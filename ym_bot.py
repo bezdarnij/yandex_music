@@ -1,6 +1,6 @@
 """
-Telegram-бот (только для владельцев): добавляет сингл или альбом из Яндекс.Музыки в плейлист
-и копирует один плейлист в другой (при повторном копировании добавляются только новые треки).
+Telegram-бот (только для владельцев): добавляет сингл или альбом из Яндекс.Музыки в плейлист,
+копирует плейлисты и создаёт версии плейлистов без цензуры по базе FckCensorData.
 Работает через вебхук, рассчитан на бесплатный веб-сервис Render.
 
 Переменные окружения (задаются в настройках Render, в код их не писать):
@@ -14,9 +14,11 @@ Telegram-бот (только для владельцев): добавляет �
     RENDER_EXTERNAL_URL  Render задаёт сам
 """
 import asyncio
+import json
 import logging
 import os
 import time
+import urllib.request
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
@@ -43,7 +45,7 @@ def ym_token(user_id: int) -> str:
     """Токен Яндекс.Музыки: личный YM_TOKEN_<id>, иначе общий YM_TOKEN."""
     token = os.environ.get(f"YM_TOKEN_{user_id}") or YM_TOKEN
     if not token:
-        raise RuntimeError("Для твоего ID не задан токен Яндекс.Музыки")
+        raise RuntimeError(f"Для твоего ID ({user_id}) не задан токен Яндекс.Музыки")
     return token
 
 
@@ -53,7 +55,7 @@ PORT = int(os.environ.get("PORT", "10000"))
 
 KIND, PLAYLIST, NEWNAME, TITLE = range(4)
 MAX_PLAYLIST_BUTTONS = 40
-KIND_PATTERN = "^kind:(track|album|copy)$"
+KIND_PATTERN = "^kind:(track|album|copy|uncensor)$"
 
 BACK_BUTTON = InlineKeyboardButton("⬅️ В главное меню", callback_data="menu")
 BACK_KEYBOARD = InlineKeyboardMarkup([[BACK_BUTTON]])
@@ -64,9 +66,38 @@ KIND_KEYBOARD = InlineKeyboardMarkup(
             InlineKeyboardButton("Сингл", callback_data="kind:track"),
             InlineKeyboardButton("Альбом", callback_data="kind:album"),
         ],
-        [InlineKeyboardButton("📋 Копировать плейлист", callback_data="kind:copy")],
+        [
+            InlineKeyboardButton("📋 Копировать плейлист", callback_data="kind:copy"),
+            InlineKeyboardButton("🔓 Плейлист без цензуры", callback_data="kind:uncensor"),
+        ],
     ]
 )
+
+# ---------- Локальная база замен треков (FckCensorData) ----------
+
+CENSOR_MAP = {}
+
+def load_censor_map():
+    """Загружает маппинг цензурных треков в нецензурные из открытой базы GitHub."""
+    global CENSOR_MAP
+    try:
+        url = "https://raw.githubusercontent.com/Hazzz895/FckCensorData/main/list_v2.json"
+        with urllib.request.urlopen(url, timeout=15) as response:
+            data = json.loads(response.read().decode('utf-8'))
+        
+        new_map = {}
+        for source in data.get("sources", []):
+            for storage in source.get("tracksStorages", []):
+                tracks = storage.get("tracks", {})
+                for censored_id, uncensored_id in tracks.items():
+                    if isinstance(uncensored_id, int):
+                        new_map[str(censored_id)] = uncensored_id
+        
+        CENSOR_MAP = new_map
+        logging.info(f"✅ Загружено {len(CENSOR_MAP)} замен треков из базы FckCensorData.")
+    except Exception as e:
+        logging.error(f"⚠️ Не удалось загрузить базу замен треков: {e}")
+        CENSOR_MAP = {}
 
 
 # ---------- Яндекс.Музыка (синхронно, вызывается через to_thread) ----------
@@ -119,7 +150,7 @@ def add_tracks(client: Client, playlist, items, progress=None):
         existing.add(str(track_id))
         added += 1
         if progress and added % 20 == 0:
-            progress(f"Копирую: добавлено {added}")
+            progress(f"Добавляю в плейлист: {added}/{len(items)}")
         time.sleep(0.3)  # чтобы не словить ограничение
     return added, skipped
 
@@ -155,7 +186,6 @@ def run_job(token: str, kind: str, playlist_kind, new_name, title: str) -> str:
     if not items:
         return "В найденном нет доступных треков."
 
-    # плейлист создаём только после того, как нашли, что добавлять
     if new_name:
         playlist = client.users_playlists_create(new_name, visibility="private")
         created = True
@@ -173,8 +203,7 @@ def run_job(token: str, kind: str, playlist_kind, new_name, title: str) -> str:
 
 
 def copy_job(token: str, src_kind, dst_kind, new_name, progress=None) -> str:
-    """Копирует все треки из исходного плейлиста в целевой.
-    Уже имеющиеся в целевом пропускаются, поэтому повторный запуск докидывает только новые."""
+    """Копирует все треки из исходного плейлиста в целевой."""
     client = Client(token).init()
 
     if not new_name and str(src_kind) == str(dst_kind):
@@ -222,6 +251,85 @@ def copy_job(token: str, src_kind, dst_kind, new_name, progress=None) -> str:
         text += f"\nУже были: {dup}"
     if unavailable:
         text += f"\nПропущено (недоступны): {unavailable}"
+    return text
+
+
+def uncensor_job(token: str, src_kind, progress=None) -> str:
+    """Создаёт копию плейлиста с заменой треков по базе FckCensorData."""
+    client = Client(token).init()
+    src = get_playlist(client, src_kind)
+    shorts = src.fetch_tracks() or []
+    if not shorts:
+        return "В исходном плейлисте нет треков."
+
+    items = []
+    replaced = already = unchanged = skipped = 0
+
+    for i, short in enumerate(shorts, 1):
+        if not short.available:
+            skipped += 1
+            continue
+        
+        track_id_str = str(short.id)
+        chosen_track = short
+        album_id = short.album_id
+
+        # Если нет album_id, пытаемся получить трек целиком
+        if not album_id:
+            full_track = short.track or short.fetch_track()
+            if full_track and full_track.albums:
+                album_id = full_track.albums[0].id
+
+        if track_id_str in CENSOR_MAP:
+            uncensored_id = CENSOR_MAP[track_id_str]
+            try:
+                # Запрашиваем конкретный трек по его новому ID
+                found_tracks = client.tracks([uncensored_id])
+                if found_tracks and len(found_tracks) > 0:
+                    alt = found_tracks[0]
+                    if alt.available and alt.albums:
+                        chosen_track = alt
+                        album_id = alt.albums[0].id
+                        replaced += 1
+                    else:
+                        unchanged += 1  # Есть в базе, но недоступен в Я.Музыке
+                else:
+                    unchanged += 1
+            except Exception:
+                unchanged += 1  # Ошибка сети/API, оставляем оригинал
+            
+            time.sleep(0.2)  # Небольшая задержка, чтобы не превысить лимиты API
+        else:
+            unchanged += 1
+
+        if album_id:
+            items.append((chosen_track.id, album_id))
+        else:
+            skipped += 1
+
+        if progress and i % 20 == 0:
+            progress(f"Обрабатываю треки: {i}/{len(shorts)}")
+
+    if not items:
+        return "Не нашлось доступных треков для добавления."
+
+    new_name = f"{src.title} (без цензуры)"
+    dst, created = get_or_create_playlist(client, new_name)
+    
+    # Защита от копирования в себя же, если пользователь переименовал исходный в " (без цензуры)"
+    if str(dst.kind) == str(src.kind):
+         return "Исходный и целевой плейлист совпадают. Переименуйте исходный плейлист."
+
+    added, dup = add_tracks(client, dst, items, progress)
+
+    text = f"«{src.title}» → «{dst.title}»" + (" (создан)" if created else " (обновлён)") + "\n"
+    text += f"Добавлено треков: {added}"
+    if dup:
+        text += f", уже были: {dup}"
+    text += f"\n✅ Заменено на версию без цензуры (по базе): {replaced}"
+    text += f"\n➖ Оставлено как есть (нет в базе): {unchanged}"
+    if skipped:
+        text += f"\n⚠️ Пропущено (недоступны/ошибка): {skipped}"
     return text
 
 
@@ -283,7 +391,14 @@ async def got_kind(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     ud["playlists"] = {str(k): t for k, t in playlists}
 
-    if kind == "copy":
+    if kind == "uncensor":
+        rows = playlist_rows(ud["playlists"], "uncensor_src")
+        rows.append([BACK_BUTTON])
+        await query.edit_message_text(
+            "Выберите плейлист, чтобы создать его копию без цензуры:", 
+            reply_markup=InlineKeyboardMarkup(rows)
+        )
+    elif kind == "copy":
         rows = playlist_rows(ud["playlists"], "src")
         rows.append([BACK_BUTTON])
         await query.edit_message_text("Откуда копировать?", reply_markup=InlineKeyboardMarkup(rows))
@@ -317,11 +432,6 @@ async def got_source(update: Update, context: ContextTypes.DEFAULT_TYPE):
     return PLAYLIST
 
 
-def title_prompt(kind: str) -> str:
-    what = "альбома" if kind == "album" else "трека"
-    return f"Название {what}, как в Яндекс.Музыке:"
-
-
 async def do_copy(update: Update, context: ContextTypes.DEFAULT_TYPE, msg, dst_kind, new_name):
     ud = context.user_data
     loop = asyncio.get_running_loop()
@@ -346,6 +456,28 @@ async def do_copy(update: Update, context: ContextTypes.DEFAULT_TYPE, msg, dst_k
     return KIND
 
 
+async def do_uncensor(update: Update, context: ContextTypes.DEFAULT_TYPE, msg, src_kind):
+    ud = context.user_data
+    loop = asyncio.get_running_loop()
+
+    def progress(text: str):
+        asyncio.run_coroutine_threadsafe(safe_edit(msg, text), loop)
+
+    try:
+        result = await asyncio.to_thread(
+            uncensor_job,
+            ym_token(update.effective_user.id),
+            src_kind,
+            progress,
+        )
+    except Exception as e:
+        logging.exception("uncensor failed")
+        result = f"Ошибка: {e}"
+    await safe_edit(msg, result)
+    await update.effective_chat.send_message("Что дальше?", reply_markup=KIND_KEYBOARD)
+    return KIND
+
+
 async def got_playlist(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
@@ -356,6 +488,18 @@ async def got_playlist(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text("Напиши название нового плейлиста:", reply_markup=BACK_KEYBOARD)
         return NEWNAME
 
+    # Обработка выбора исходного плейлиста для режима "без цензуры"
+    if query.data.startswith("uncensor_src:"):
+        if "playlists" not in ud:
+            await query.edit_message_text("Диалог сбросился.", reply_markup=BACK_KEYBOARD)
+            return KIND
+        src_name = ud["playlists"].get(value, "плейлист")
+        await query.edit_message_text(
+            f"Плейлист: {src_name}\nСоздаю копию без цензуры, это займёт пару минут..."
+        )
+        return await do_uncensor(update, context, query.message, value)
+
+    # Обработка обычного копирования
     if ud.get("kind") == "copy":
         if "src_kind" not in ud:
             await query.edit_message_text("Диалог сбросился.", reply_markup=BACK_KEYBOARD)
@@ -363,6 +507,7 @@ async def got_playlist(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text("Копирую, это может занять несколько минут...")
         return await do_copy(update, context, query.message, value, None)
 
+    # Обработка добавления трека/альбома
     ud["playlist_kind"] = value
     name = ud.get("playlists", {}).get(value, "плейлист")
     await query.edit_message_text(
@@ -370,6 +515,11 @@ async def got_playlist(update: Update, context: ContextTypes.DEFAULT_TYPE):
         reply_markup=BACK_KEYBOARD,
     )
     return TITLE
+
+
+def title_prompt(kind: str) -> str:
+    what = "альбома" if kind == "album" else "трека"
+    return f"Название {what}, как в Яндекс.Музыке:"
 
 
 async def got_newname(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -421,13 +571,15 @@ async def stale(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 def main():
+    # Загружаем базу замен при старте приложения
+    load_censor_map()
+    
     app = Application.builder().token(BOT_TOKEN).build()
     app.add_handler(TypeHandler(Update, only_owner), group=-1)
 
     conv = ConversationHandler(
         entry_points=[
             CommandHandler("start", start),
-            # кнопки меню работают и после засыпания сервиса
             CallbackQueryHandler(got_kind, pattern=KIND_PATTERN),
             CallbackQueryHandler(to_menu, pattern="^menu$"),
         ],
@@ -435,13 +587,13 @@ def main():
             KIND: [CallbackQueryHandler(got_kind, pattern=KIND_PATTERN)],
             PLAYLIST: [
                 CallbackQueryHandler(got_source, pattern="^src:"),
-                CallbackQueryHandler(got_playlist, pattern="^pl:"),
+                CallbackQueryHandler(got_playlist, pattern="^(pl:|uncensor_src:)"),
             ],
             NEWNAME: [MessageHandler(filters.TEXT & ~filters.COMMAND, got_newname)],
             TITLE: [MessageHandler(filters.TEXT & ~filters.COMMAND, got_title)],
         },
         fallbacks=[
-            CallbackQueryHandler(to_menu, pattern="^menu$"),  # «назад» из любого шага
+            CallbackQueryHandler(to_menu, pattern="^menu$"),
             CommandHandler("cancel", cancel),
             CommandHandler("start", start),
         ],
