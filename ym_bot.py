@@ -75,8 +75,8 @@ KIND_KEYBOARD = InlineKeyboardMarkup(
     ]
 )
 
-# ---------- Локальная база замен треков (FckCensorData) ----------
 
+# ---------- Локальная база замен треков (FckCensorData) ----------
 CENSOR_MAP = {}
 
 def load_censor_map():
@@ -86,21 +86,18 @@ def load_censor_map():
         url = "https://raw.githubusercontent.com/Hazzz895/FckCensorData/main/list_v2.json"
         with urllib.request.urlopen(url, timeout=15) as response:
             data = json.loads(response.read().decode('utf-8'))
-        
-        new_map = {}
-        for source in data.get("sources", []):
-            for storage in source.get("tracksStorages", []):
-                tracks = storage.get("tracks", {})
-                for censored_id, uncensored_id in tracks.items():
-                    if isinstance(uncensored_id, int):
-                        new_map[str(censored_id)] = uncensored_id
-        
-        CENSOR_MAP = new_map
-        logging.info(f"✅ Загружено {len(CENSOR_MAP)} замен треков из базы FckCensorData.")
-    except Exception as e:
-        logging.error(f"⚠️ Не удалось загрузить базу замен треков: {e}")
-        CENSOR_MAP = {}
-
+    new_map = {}
+    for source in data.get("sources", []):
+        for storage in source.get("tracksStorages", []):
+            tracks = storage.get("tracks", {})
+            for censored_id, uncensored_id in tracks.items():
+                if isinstance(uncensored_id, int):
+                    new_map[str(censored_id)] = uncensored_id
+    CENSOR_MAP = new_map
+    logging.info(f"✅ Загружено {len(CENSOR_MAP)} замен треков из базы FckCensorData.")
+except Exception as e:
+    logging.error(f"⚠️ Не удалось загрузить базу замен треков: {e}")
+    CENSOR_MAP = {}
 
 # ---------- Яндекс.Музыка (синхронно, вызывается через to_thread) ----------
 
@@ -302,19 +299,15 @@ def uncensor_job(token: str, src_kind, progress=None) -> str:
     shorts = src.fetch_tracks() or []
     if not shorts:
         return "В исходном плейлисте нет треков."
-
     items = []
     replaced = already = unchanged = skipped = 0
-
     for i, short in enumerate(shorts, 1):
         track_id, album_id, available = short_info(short)
         if available is False:
             skipped += 1
             continue
-
         track_id_str = str(track_id)
         chosen_id = track_id
-
         if track_id_str in CENSOR_MAP:
             uncensored_id = CENSOR_MAP[track_id_str]
             try:
@@ -332,31 +325,23 @@ def uncensor_job(token: str, src_kind, progress=None) -> str:
                     unchanged += 1
             except Exception:
                 unchanged += 1  # Ошибка сети/API, оставляем оригинал
-            
             time.sleep(0.2)  # Небольшая задержка, чтобы не превысить лимиты API
         else:
             unchanged += 1
-
         if album_id:
             items.append((chosen_id, album_id))
         else:
             skipped += 1
-
         if progress and i % 20 == 0:
             progress(f"Обрабатываю треки: {i}/{len(shorts)}")
-
     if not items:
         return "Не нашлось доступных треков для добавления."
-
     new_name = f"{src.title} (без цензуры)"
     dst, created = get_or_create_playlist(client, new_name)
-    
     # Защита от копирования в себя же, если пользователь переименовал исходный в " (без цензуры)"
     if str(dst.kind) == str(src.kind):
          return "Исходный и целевой плейлист совпадают. Переименуйте исходный плейлист."
-
     added, dup = add_tracks(client, dst, items, progress)
-
     text = f"«{src.title}» → «{dst.title}»" + (" (создан)" if created else " (обновлён)") + "\n"
     text += f"Добавлено треков: {added}"
     if dup:
