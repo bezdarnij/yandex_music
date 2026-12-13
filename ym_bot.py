@@ -5,8 +5,11 @@ Telegram-бот (только для владельца): добавляет с�
 
 Переменные окружения (задаются в настройках Render, в код их не писать):
     BOT_TOKEN       токен бота от @BotFather
-    YM_TOKEN        токен Яндекс.Музыки
-    OWNER_ID        твой Telegram ID (цифры), бот отвечает только тебе
+    YM_TOKEN        токен Яндекс.Музыки (общий для всех владельцев)
+    YM_TOKEN_<id>   необязательно: личный токен для конкретного Telegram ID,
+                    например YM_TOKEN_123456789; он главнее общего YM_TOKEN
+    OWNER_IDS       Telegram ID через запятую, например 111111111,222222222;
+                    бот отвечает только им
     WEBHOOK_SECRET  любая случайная строка из латинских букв, цифр, _ и -
     RENDER_EXTERNAL_URL  Render задаёт сам
 """
@@ -33,8 +36,18 @@ from yandex_music import Client
 logging.basicConfig(level=logging.INFO)
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
-YM_TOKEN = os.environ["YM_TOKEN"]
-OWNER_ID = int(os.environ["OWNER_ID"])
+YM_TOKEN = os.environ.get("YM_TOKEN")
+OWNER_IDS = {int(x) for x in os.environ["OWNER_IDS"].replace(" ", "").split(",") if x}
+
+
+def ym_token(user_id: int) -> str:
+    """Токен Яндекс.Музыки: личный YM_TOKEN_<id>, иначе общий YM_TOKEN."""
+    token = os.environ.get(f"YM_TOKEN_{user_id}") or YM_TOKEN
+    if not token:
+        raise RuntimeError("Для твоего ID не задан токен Яндекс.Музыки")
+    return token
+
+
 WEBHOOK_SECRET = os.environ["WEBHOOK_SECRET"]
 BASE_URL = os.environ.get("RENDER_EXTERNAL_URL") or os.environ["WEBHOOK_BASE_URL"]
 PORT = int(os.environ.get("PORT", "10000"))
@@ -75,8 +88,8 @@ def norm(s: str) -> str:
     return re.sub(r"\s+", " ", s).strip()
 
 
-def list_playlists():
-    client = Client(YM_TOKEN).init()
+def list_playlists(token: str):
+    client = Client(token).init()
     return [(p.kind, p.title) for p in client.users_playlists_list()]
 
 
@@ -110,8 +123,8 @@ def add_tracks(client: Client, playlist, items, progress=None):
     return added, skipped
 
 
-def run_job(kind: str, playlist_kind, new_name, title: str) -> str:
-    client = Client(YM_TOKEN).init()
+def run_job(token: str, kind: str, playlist_kind, new_name, title: str) -> str:
+    client = Client(token).init()
 
     if kind == "album":
         res = client.search(title, type_="album")
@@ -180,9 +193,9 @@ def find_uncensored(client: Client, track):
     return None
 
 
-def uncensor_job(playlist_kind, progress) -> str:
+def uncensor_job(token: str, playlist_kind, progress) -> str:
     """Создаёт копию плейлиста «<имя> (без цензуры)»: где есть версия explicit, берёт её."""
-    client = Client(YM_TOKEN).init()
+    client = Client(token).init()
     res = client.users_playlists(playlist_kind)
     src = res[0] if isinstance(res, list) else res
     shorts = src.fetch_tracks() or []
@@ -241,9 +254,9 @@ def uncensor_job(playlist_kind, progress) -> str:
 # ---------- Telegram-диалог ----------
 
 async def only_owner(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Все апдейты не от владельца отбрасываются до любых обработчиков."""
+    """Все апдейты не от разрешённых ID отбрасываются до любых обработчиков."""
     user = update.effective_user
-    if not user or user.id != OWNER_ID:
+    if not user or user.id not in OWNER_IDS:
         raise ApplicationHandlerStop
 
 
@@ -269,7 +282,7 @@ async def got_kind(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.pop("playlist_kind", None)
 
     try:
-        playlists = await asyncio.to_thread(list_playlists)
+        playlists = await asyncio.to_thread(list_playlists, ym_token(update.effective_user.id))
     except Exception as e:
         logging.exception("playlists failed")
         await query.edit_message_text(f"Не получилось получить плейлисты: {e}")
@@ -317,7 +330,9 @@ async def got_playlist(update: Update, context: ContextTypes.DEFAULT_TYPE):
             asyncio.run_coroutine_threadsafe(safe_edit(msg, text), loop)
 
         try:
-            result = await asyncio.to_thread(uncensor_job, value, progress)
+            result = await asyncio.to_thread(
+                uncensor_job, ym_token(update.effective_user.id), value, progress
+            )
         except Exception as e:
             logging.exception("uncensor failed")
             result = f"Ошибка: {e}"
@@ -342,6 +357,7 @@ async def got_title(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         result = await asyncio.to_thread(
             run_job,
+            ym_token(update.effective_user.id),
             ud["kind"],
             ud.get("playlist_kind"),
             ud.get("new_name"),
