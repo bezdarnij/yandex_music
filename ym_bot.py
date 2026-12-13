@@ -1,6 +1,7 @@
 """
 Telegram-бот (только для владельцев): добавляет сингл или альбом из Яндекс.Музыки в плейлист,
 копирует плейлисты и создаёт версии плейлистов без цензуры по базе FckCensorData.
+При добавлении сингла или альбома можно выбрать конкретный вариант из результатов поиска.
 Работает через вебхук, рассчитан на бесплатный веб-сервис Render.
 
 Переменные окружения (задаются в настройках Render, в код их не писать):
@@ -53,8 +54,9 @@ WEBHOOK_SECRET = os.environ["WEBHOOK_SECRET"]
 BASE_URL = os.environ.get("RENDER_EXTERNAL_URL") or os.environ["WEBHOOK_BASE_URL"]
 PORT = int(os.environ.get("PORT", "10000"))
 
-KIND, PLAYLIST, NEWNAME, TITLE = range(4)
+KIND, PLAYLIST, NEWNAME, TITLE, CHOOSE = range(5)
 MAX_PLAYLIST_BUTTONS = 40
+MAX_RESULTS = 8
 KIND_PATTERN = "^kind:(track|album|copy|uncensor)$"
 
 BACK_BUTTON = InlineKeyboardButton("⬅️ В главное меню", callback_data="menu")
@@ -106,13 +108,42 @@ def is_explicit(obj) -> bool:
     return getattr(obj, "content_warning", None) == "explicit"
 
 
-def pick(items, query: str):
-    """Точное совпадение названия + версия без цензуры. При равенстве берётся первый результат."""
-    q = query.strip().lower()
-    return max(
-        items,
-        key=lambda x: ((x.title or "").strip().lower() == q) * 2 + is_explicit(x),
-    )
+def names(artists) -> str:
+    return ", ".join(a.name for a in (artists or []) if a.name) or "Неизвестный исполнитель"
+
+
+def search_candidates(token: str, kind: str, query: str):
+    """Ищет в Яндекс.Музыке и возвращает список вариантов для выбора, в порядке выдачи Яндекса."""
+    client = Client(token).init()
+    cands = []
+
+    if kind == "album":
+        res = client.search(query, type_="album")
+        albums = res.albums.results if res and res.albums and res.albums.results else []
+        for a in albums[:MAX_RESULTS]:
+            label = f"{names(a.artists)} — {a.title}"
+            if a.year:
+                label += f" ({a.year})"
+            if is_explicit(a):
+                label += " 🅴"
+            cands.append({"id": a.id, "album_id": None, "label": label})
+    else:
+        res = client.search(query, type_="track")
+        tracks = res.tracks.results if res and res.tracks and res.tracks.results else []
+        for t in tracks[: MAX_RESULTS * 2]:
+            if not t.available or not t.albums:
+                continue
+            label = f"{names(t.artists)} — {t.title}"
+            if is_explicit(t):
+                label += " 🅴"
+            album_title = t.albums[0].title
+            if album_title and album_title != t.title:
+                label += f" · {album_title}"
+            cands.append({"id": t.id, "album_id": t.albums[0].id, "label": label})
+            if len(cands) >= MAX_RESULTS:
+                break
+
+    return cands
 
 
 def list_playlists(token: str):
@@ -155,36 +186,27 @@ def add_tracks(client: Client, playlist, items, progress=None):
     return added, skipped
 
 
-def run_job(token: str, kind: str, playlist_kind, new_name, title: str) -> str:
+def run_job(token: str, kind: str, cand: dict, playlist_kind, new_name) -> str:
+    """Добавляет выбранный вариант (трек или альбом целиком) в плейлист."""
     client = Client(token).init()
 
     if kind == "album":
-        res = client.search(title, type_="album")
-        if not res or not res.albums or not res.albums.results:
+        full = client.albums_with_tracks(cand["id"])
+        if not full:
             return "Альбом не найден."
-        album = pick(res.albums.results[:10], title)
-        full = client.albums_with_tracks(album.id)
         items = [
-            (t.id, album.id)
+            (t.id, full.id)
             for volume in (full.volumes or [])
             for t in volume
             if t.available
         ]
-        artists = ", ".join(a.name for a in album.artists)
-        label = f"Альбом: {artists} — {album.title}" + (" (explicit)" if is_explicit(album) else "")
+        label = f"Альбом: {cand['label']}"
     else:
-        res = client.search(title, type_="track")
-        if not res or not res.tracks or not res.tracks.results:
-            return "Трек не найден."
-        track = pick(res.tracks.results[:10], title)
-        if not track.available or not track.albums:
-            return "Трек найден, но недоступен."
-        items = [(track.id, track.albums[0].id)]
-        artists = ", ".join(a.name for a in track.artists)
-        label = f"Трек: {artists} — {track.title}" + (" (explicit)" if is_explicit(track) else "")
+        items = [(cand["id"], cand["album_id"])]
+        label = f"Трек: {cand['label']}"
 
     if not items:
-        return "В найденном нет доступных треков."
+        return "В выбранном нет доступных треков."
 
     if new_name:
         playlist = client.users_playlists_create(new_name, visibility="private")
@@ -519,7 +541,10 @@ async def got_playlist(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 def title_prompt(kind: str) -> str:
     what = "альбома" if kind == "album" else "трека"
-    return f"Название {what}, как в Яндекс.Музыке:"
+    return (
+        f"Название {what}, как в Яндекс.Музыке. "
+        "Можно вместе с исполнителем, так найдётся точнее:"
+    )
 
 
 async def got_newname(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -538,21 +563,66 @@ async def got_newname(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def got_title(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Ищет по введённому названию и показывает варианты кнопками. Работает и как повторный поиск."""
     ud = context.user_data
-    msg = await update.message.reply_text("Ищу и добавляю...")
+    if "kind" not in ud:
+        await update.message.reply_text("Диалог сбросился.", reply_markup=BACK_KEYBOARD)
+        return KIND
+
+    msg = await update.message.reply_text("Ищу...")
+    try:
+        cands = await asyncio.to_thread(
+            search_candidates, ym_token(update.effective_user.id), ud["kind"], update.message.text.strip()
+        )
+    except Exception as e:
+        logging.exception("search failed")
+        await msg.edit_text(f"Ошибка поиска: {e}", reply_markup=BACK_KEYBOARD)
+        return TITLE
+
+    if not cands:
+        await msg.edit_text(
+            "Ничего не нашлось. Напиши название ещё раз, можно вместе с исполнителем.",
+            reply_markup=BACK_KEYBOARD,
+        )
+        return TITLE
+
+    ud["cands"] = cands
+    rows = [
+        [InlineKeyboardButton(c["label"][:60], callback_data=f"c:{i}")]
+        for i, c in enumerate(cands)
+    ]
+    rows.append([BACK_BUTTON])
+    await msg.edit_text(
+        "Выбери нужный вариант. Если его нет, напиши название ещё раз, можно вместе с исполнителем:",
+        reply_markup=InlineKeyboardMarkup(rows),
+    )
+    return CHOOSE
+
+
+async def got_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    ud = context.user_data
+    cands = ud.get("cands")
+    idx = int(query.data.split(":", 1)[1])
+    if not cands or idx >= len(cands) or "kind" not in ud:
+        await query.edit_message_text("Диалог сбросился.", reply_markup=BACK_KEYBOARD)
+        return KIND
+
+    await query.edit_message_text("Добавляю...")
     try:
         result = await asyncio.to_thread(
             run_job,
             ym_token(update.effective_user.id),
             ud["kind"],
+            cands[idx],
             ud.get("playlist_kind"),
             ud.get("new_name"),
-            update.message.text.strip(),
         )
     except Exception as e:
         logging.exception("job failed")
         result = f"Ошибка: {e}"
-    await msg.edit_text(result)
+    await safe_edit(query.message, result)
     await update.effective_chat.send_message("Что дальше?", reply_markup=KIND_KEYBOARD)
     return KIND
 
@@ -591,6 +661,10 @@ def main():
             ],
             NEWNAME: [MessageHandler(filters.TEXT & ~filters.COMMAND, got_newname)],
             TITLE: [MessageHandler(filters.TEXT & ~filters.COMMAND, got_title)],
+            CHOOSE: [
+                CallbackQueryHandler(got_choice, pattern=r"^c:\d+$"),
+                MessageHandler(filters.TEXT & ~filters.COMMAND, got_title),
+            ],
         },
         fallbacks=[
             CallbackQueryHandler(to_menu, pattern="^menu$"),
