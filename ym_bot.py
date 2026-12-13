@@ -108,6 +108,31 @@ def is_explicit(obj) -> bool:
     return getattr(obj, "content_warning", None) == "explicit"
 
 
+def short_info(short):
+    """Возвращает (id трека, id альбома, доступность) для элемента плейлиста.
+    Работает и с TrackShort (у него нет available), и с полным Track.
+    available: True / False / None, если Яндекс не сообщил."""
+    track_id = getattr(short, "id", None)
+    available = getattr(short, "available", None)
+    album_id = getattr(short, "album_id", None)
+    track = getattr(short, "track", None)
+
+    if track is None and getattr(short, "albums", None):
+        track = short  # это уже полный Track
+    if track is None and (available is None or not album_id) and hasattr(short, "fetch_track"):
+        try:
+            track = short.fetch_track()
+        except Exception:
+            track = None
+
+    if track is not None:
+        if available is None:
+            available = getattr(track, "available", None)
+        if not album_id and getattr(track, "albums", None):
+            album_id = track.albums[0].id
+    return track_id, album_id, available
+
+
 def names(artists) -> str:
     return ", ".join(a.name for a in (artists or []) if a.name) or "Неизвестный исполнитель"
 
@@ -239,17 +264,11 @@ def copy_job(token: str, src_kind, dst_kind, new_name, progress=None) -> str:
     items = []
     unavailable = 0
     for short in shorts:
-        if short.available is False:
+        track_id, album_id, available = short_info(short)
+        if available is False or not album_id:
             unavailable += 1
             continue
-        album_id = short.album_id
-        if not album_id:
-            track = short.track or short.fetch_track()
-            album_id = track.albums[0].id if track and track.albums else None
-        if not album_id:
-            unavailable += 1
-            continue
-        items.append((short.id, album_id))
+        items.append((track_id, album_id))
 
     if not items:
         return "Не нашлось доступных треков."
@@ -288,19 +307,13 @@ def uncensor_job(token: str, src_kind, progress=None) -> str:
     replaced = already = unchanged = skipped = 0
 
     for i, short in enumerate(shorts, 1):
-        if not short.available:
+        track_id, album_id, available = short_info(short)
+        if available is False:
             skipped += 1
             continue
-        
-        track_id_str = str(short.id)
-        chosen_track = short
-        album_id = short.album_id
 
-        # Если нет album_id, пытаемся получить трек целиком
-        if not album_id:
-            full_track = short.track or short.fetch_track()
-            if full_track and full_track.albums:
-                album_id = full_track.albums[0].id
+        track_id_str = str(track_id)
+        chosen_id = track_id
 
         if track_id_str in CENSOR_MAP:
             uncensored_id = CENSOR_MAP[track_id_str]
@@ -310,7 +323,7 @@ def uncensor_job(token: str, src_kind, progress=None) -> str:
                 if found_tracks and len(found_tracks) > 0:
                     alt = found_tracks[0]
                     if alt.available and alt.albums:
-                        chosen_track = alt
+                        chosen_id = alt.id
                         album_id = alt.albums[0].id
                         replaced += 1
                     else:
@@ -325,7 +338,7 @@ def uncensor_job(token: str, src_kind, progress=None) -> str:
             unchanged += 1
 
         if album_id:
-            items.append((chosen_track.id, album_id))
+            items.append((chosen_id, album_id))
         else:
             skipped += 1
 
