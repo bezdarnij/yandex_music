@@ -1,5 +1,6 @@
 """
-Telegram-бот (только для владельцев): добавляет сингл или альбом из Яндекс.Музыки в плейлист.
+Telegram-бот (только для владельцев): добавляет сингл или альбом из Яндекс.Музыки в плейлист
+и копирует один плейлист в другой (при повторном копировании добавляются только новые треки).
 Работает через вебхук, рассчитан на бесплатный веб-сервис Render.
 
 Переменные окружения (задаются в настройках Render, в код их не писать):
@@ -52,16 +53,19 @@ PORT = int(os.environ.get("PORT", "10000"))
 
 KIND, PLAYLIST, NEWNAME, TITLE = range(4)
 MAX_PLAYLIST_BUTTONS = 40
-KIND_PATTERN = "^kind:(track|album)$"
+KIND_PATTERN = "^kind:(track|album|copy)$"
 
 BACK_BUTTON = InlineKeyboardButton("⬅️ В главное меню", callback_data="menu")
 BACK_KEYBOARD = InlineKeyboardMarkup([[BACK_BUTTON]])
 
 KIND_KEYBOARD = InlineKeyboardMarkup(
-    [[
-        InlineKeyboardButton("Сингл", callback_data="kind:track"),
-        InlineKeyboardButton("Альбом", callback_data="kind:album"),
-    ]]
+    [
+        [
+            InlineKeyboardButton("Сингл", callback_data="kind:track"),
+            InlineKeyboardButton("Альбом", callback_data="kind:album"),
+        ],
+        [InlineKeyboardButton("📋 Копировать плейлист", callback_data="kind:copy")],
+    ]
 )
 
 
@@ -90,7 +94,19 @@ def refresh(client: Client, playlist):
     return res[0] if isinstance(res, list) else res
 
 
-def add_tracks(client: Client, playlist, items):
+def get_playlist(client: Client, kind):
+    res = client.users_playlists(kind)
+    return res[0] if isinstance(res, list) else res
+
+
+def get_or_create_playlist(client: Client, name: str):
+    for p in client.users_playlists_list():
+        if (p.title or "").strip().lower() == name.strip().lower():
+            return p, False
+    return client.users_playlists_create(name, visibility="private"), True
+
+
+def add_tracks(client: Client, playlist, items, progress=None):
     """items: список (track_id, album_id). Пропускает те, что уже в плейлисте."""
     existing = {str(t.id) for t in (playlist.fetch_tracks() or [])}
     added = skipped = 0
@@ -102,6 +118,8 @@ def add_tracks(client: Client, playlist, items):
         playlist.insert_track(track_id, album_id, at=playlist.track_count)
         existing.add(str(track_id))
         added += 1
+        if progress and added % 20 == 0:
+            progress(f"Копирую: добавлено {added}")
         time.sleep(0.3)  # чтобы не словить ограничение
     return added, skipped
 
@@ -142,8 +160,7 @@ def run_job(token: str, kind: str, playlist_kind, new_name, title: str) -> str:
         playlist = client.users_playlists_create(new_name, visibility="private")
         created = True
     else:
-        res = client.users_playlists(playlist_kind)
-        playlist = res[0] if isinstance(res, list) else res
+        playlist = get_playlist(client, playlist_kind)
         created = False
 
     added, skipped = add_tracks(client, playlist, items)
@@ -152,6 +169,59 @@ def run_job(token: str, kind: str, playlist_kind, new_name, title: str) -> str:
     text += f"Добавлено треков: {added}"
     if skipped:
         text += f", уже были: {skipped}"
+    return text
+
+
+def copy_job(token: str, src_kind, dst_kind, new_name, progress=None) -> str:
+    """Копирует все треки из исходного плейлиста в целевой.
+    Уже имеющиеся в целевом пропускаются, поэтому повторный запуск докидывает только новые."""
+    client = Client(token).init()
+
+    if not new_name and str(src_kind) == str(dst_kind):
+        return "Исходный и целевой плейлист совпадают."
+
+    src = get_playlist(client, src_kind)
+    shorts = src.fetch_tracks() or []
+    if not shorts:
+        return "В исходном плейлисте нет треков."
+
+    items = []
+    unavailable = 0
+    for short in shorts:
+        if short.available is False:
+            unavailable += 1
+            continue
+        album_id = short.album_id
+        if not album_id:
+            track = short.track or short.fetch_track()
+            album_id = track.albums[0].id if track and track.albums else None
+        if not album_id:
+            unavailable += 1
+            continue
+        items.append((short.id, album_id))
+
+    if not items:
+        return "Не нашлось доступных треков."
+
+    if new_name:
+        dst, created = get_or_create_playlist(client, new_name)
+        if str(dst.kind) == str(src.kind):
+            return "Исходный и целевой плейлист совпадают."
+    else:
+        dst = get_playlist(client, dst_kind)
+        created = False
+
+    added, dup = add_tracks(client, dst, items, progress)
+
+    text = f"«{src.title}» → «{dst.title}»" + (" (плейлист создан)" if created else "") + "\n"
+    if added:
+        text += f"Добавлено треков: {added}"
+    else:
+        text += "Новых треков нет, плейлисты уже совпадают."
+    if dup:
+        text += f"\nУже были: {dup}"
+    if unavailable:
+        text += f"\nПропущено (недоступны): {unavailable}"
     return text
 
 
@@ -164,9 +234,24 @@ async def only_owner(update: Update, context: ContextTypes.DEFAULT_TYPE):
         raise ApplicationHandlerStop
 
 
+async def safe_edit(msg, text: str):
+    try:
+        await msg.edit_text(text)
+    except Exception:
+        pass
+
+
+def playlist_rows(playlists: dict, prefix: str, exclude=None):
+    return [
+        [InlineKeyboardButton(title or "Без названия", callback_data=f"{prefix}:{pk}")]
+        for pk, title in list(playlists.items())[:MAX_PLAYLIST_BUTTONS + 1]
+        if pk != exclude
+    ][:MAX_PLAYLIST_BUTTONS]
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.clear()
-    await update.message.reply_text("Что добавляем?", reply_markup=KIND_KEYBOARD)
+    await update.message.reply_text("Что делаем?", reply_markup=KIND_KEYBOARD)
     return KIND
 
 
@@ -175,16 +260,17 @@ async def to_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
     context.user_data.clear()
-    await query.edit_message_text("Что добавляем?", reply_markup=KIND_KEYBOARD)
+    await query.edit_message_text("Что делаем?", reply_markup=KIND_KEYBOARD)
     return KIND
 
 
 async def got_kind(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
-    context.user_data["kind"] = query.data.split(":", 1)[1]
-    context.user_data.pop("new_name", None)
-    context.user_data.pop("playlist_kind", None)
+    kind = query.data.split(":", 1)[1]
+    ud = context.user_data
+    ud.clear()
+    ud["kind"] = kind
 
     try:
         playlists = await asyncio.to_thread(list_playlists, ym_token(update.effective_user.id))
@@ -195,14 +281,39 @@ async def got_kind(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return KIND
 
-    context.user_data["playlists"] = {str(k): t for k, t in playlists}
-    rows = [
-        [InlineKeyboardButton(title or "Без названия", callback_data=f"pl:{pk}")]
-        for pk, title in playlists[:MAX_PLAYLIST_BUTTONS]
-    ]
+    ud["playlists"] = {str(k): t for k, t in playlists}
+
+    if kind == "copy":
+        rows = playlist_rows(ud["playlists"], "src")
+        rows.append([BACK_BUTTON])
+        await query.edit_message_text("Откуда копировать?", reply_markup=InlineKeyboardMarkup(rows))
+    else:
+        rows = playlist_rows(ud["playlists"], "pl")
+        rows.append([InlineKeyboardButton("➕ Создать новый плейлист", callback_data="pl:new")])
+        rows.append([BACK_BUTTON])
+        await query.edit_message_text("В какой плейлист добавить?", reply_markup=InlineKeyboardMarkup(rows))
+    return PLAYLIST
+
+
+async def got_source(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Шаг копирования: выбран исходный плейлист, теперь выбираем целевой."""
+    query = update.callback_query
+    await query.answer()
+    ud = context.user_data
+    src = query.data.split(":", 1)[1]
+    playlists = ud.get("playlists")
+    if not playlists or ud.get("kind") != "copy":
+        await query.edit_message_text("Диалог сбросился.", reply_markup=BACK_KEYBOARD)
+        return KIND
+
+    ud["src_kind"] = src
+    rows = playlist_rows(playlists, "pl", exclude=src)
     rows.append([InlineKeyboardButton("➕ Создать новый плейлист", callback_data="pl:new")])
     rows.append([BACK_BUTTON])
-    await query.edit_message_text("В какой плейлист добавить?", reply_markup=InlineKeyboardMarkup(rows))
+    await query.edit_message_text(
+        f"Откуда: {playlists.get(src, 'плейлист')}\nКуда копировать?",
+        reply_markup=InlineKeyboardMarkup(rows),
+    )
     return PLAYLIST
 
 
@@ -211,29 +322,68 @@ def title_prompt(kind: str) -> str:
     return f"Название {what}, как в Яндекс.Музыке:"
 
 
+async def do_copy(update: Update, context: ContextTypes.DEFAULT_TYPE, msg, dst_kind, new_name):
+    ud = context.user_data
+    loop = asyncio.get_running_loop()
+
+    def progress(text: str):
+        asyncio.run_coroutine_threadsafe(safe_edit(msg, text), loop)
+
+    try:
+        result = await asyncio.to_thread(
+            copy_job,
+            ym_token(update.effective_user.id),
+            ud["src_kind"],
+            dst_kind,
+            new_name,
+            progress,
+        )
+    except Exception as e:
+        logging.exception("copy failed")
+        result = f"Ошибка: {e}"
+    await safe_edit(msg, result)
+    await update.effective_chat.send_message("Что дальше?", reply_markup=KIND_KEYBOARD)
+    return KIND
+
+
 async def got_playlist(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
+    ud = context.user_data
     value = query.data.split(":", 1)[1]
 
     if value == "new":
         await query.edit_message_text("Напиши название нового плейлиста:", reply_markup=BACK_KEYBOARD)
         return NEWNAME
 
-    context.user_data["playlist_kind"] = value
-    name = context.user_data.get("playlists", {}).get(value, "плейлист")
+    if ud.get("kind") == "copy":
+        if "src_kind" not in ud:
+            await query.edit_message_text("Диалог сбросился.", reply_markup=BACK_KEYBOARD)
+            return KIND
+        await query.edit_message_text("Копирую, это может занять несколько минут...")
+        return await do_copy(update, context, query.message, value, None)
+
+    ud["playlist_kind"] = value
+    name = ud.get("playlists", {}).get(value, "плейлист")
     await query.edit_message_text(
-        f"Плейлист: {name}\n{title_prompt(context.user_data['kind'])}",
+        f"Плейлист: {name}\n{title_prompt(ud['kind'])}",
         reply_markup=BACK_KEYBOARD,
     )
     return TITLE
 
 
 async def got_newname(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data["new_name"] = update.message.text.strip()
-    await update.message.reply_text(
-        title_prompt(context.user_data["kind"]), reply_markup=BACK_KEYBOARD
-    )
+    ud = context.user_data
+    ud["new_name"] = update.message.text.strip()
+
+    if ud.get("kind") == "copy":
+        if "src_kind" not in ud:
+            await update.message.reply_text("Диалог сбросился.", reply_markup=BACK_KEYBOARD)
+            return KIND
+        msg = await update.message.reply_text("Копирую, это может занять несколько минут...")
+        return await do_copy(update, context, msg, None, ud["new_name"])
+
+    await update.message.reply_text(title_prompt(ud["kind"]), reply_markup=BACK_KEYBOARD)
     return TITLE
 
 
@@ -253,7 +403,7 @@ async def got_title(update: Update, context: ContextTypes.DEFAULT_TYPE):
         logging.exception("job failed")
         result = f"Ошибка: {e}"
     await msg.edit_text(result)
-    await update.effective_chat.send_message("Добавить ещё?", reply_markup=KIND_KEYBOARD)
+    await update.effective_chat.send_message("Что дальше?", reply_markup=KIND_KEYBOARD)
     return KIND
 
 
@@ -283,7 +433,10 @@ def main():
         ],
         states={
             KIND: [CallbackQueryHandler(got_kind, pattern=KIND_PATTERN)],
-            PLAYLIST: [CallbackQueryHandler(got_playlist, pattern="^pl:")],
+            PLAYLIST: [
+                CallbackQueryHandler(got_source, pattern="^src:"),
+                CallbackQueryHandler(got_playlist, pattern="^pl:"),
+            ],
             NEWNAME: [MessageHandler(filters.TEXT & ~filters.COMMAND, got_newname)],
             TITLE: [MessageHandler(filters.TEXT & ~filters.COMMAND, got_title)],
         },
