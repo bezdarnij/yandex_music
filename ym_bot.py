@@ -83,29 +83,22 @@ def load_censor_map():
     """Загружает маппинг цензурных треков в нецензурные из открытой базы GitHub."""
     global CENSOR_MAP
     try:
-        url = "https://raw.githubusercontent.com/Hazzz895/FckCensorData/main/list_v2.json"
+        # Используем list.json, так как он содержит полные маппинги в виде URL
+        url = "https://raw.githubusercontent.com/Hazzz895/FckCensorData/main/list.json"
         with urllib.request.urlopen(url, timeout=15) as response:
             data = json.loads(response.read().decode('utf-8'))
         
         new_map = {}
-        skipped_types = {}
-        for source in data.get("sources", []):
-            for storage in source.get("tracksStorages", []):
-                tracks = storage.get("tracks", {})
-                for censored_id, uncensored_id in tracks.items():
-                    # Принимаем и int, и строку с числом (исправляем главную причину пустой базы)
-                    if isinstance(uncensored_id, int):
-                        new_map[str(censored_id)] = uncensored_id
-                    elif isinstance(uncensored_id, str) and uncensored_id.isdigit():
-                        new_map[str(censored_id)] = int(uncensored_id)
-                    else:
-                        t = type(uncensored_id).__name__
-                        skipped_types[t] = skipped_types.get(t, 0) + 1
+        tracks_data = data.get("tracks", {})
+        for censored_id, url_val in tracks_data.items():
+            if isinstance(url_val, str) and url_val.startswith("https://"):
+                # Извлекаем ID нецензурного трека из конца URL (например, .../tracks/149665384)
+                uncensored_id = url_val.rstrip('/').split('/')[-1]
+                if uncensored_id.isdigit():
+                    new_map[str(censored_id)] = int(uncensored_id)
         
         CENSOR_MAP = new_map
-        logging.info(f"✅ Загружено {len(CENSOR_MAP)} замен треков из базы FckCensorData.")
-        if skipped_types:
-            logging.info(f"⚠️ Пропущено записей другого формата: {skipped_types}")
+        logging.info(f"✅ Загружено {len(CENSOR_MAP)} замен треков из базы FckCensorData (list.json).")
         
         # Показываем пару примеров для отладки в логах Render
         sample = list(CENSOR_MAP.items())[:3]
