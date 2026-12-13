@@ -86,18 +86,34 @@ def load_censor_map():
         url = "https://raw.githubusercontent.com/Hazzz895/FckCensorData/main/list_v2.json"
         with urllib.request.urlopen(url, timeout=15) as response:
             data = json.loads(response.read().decode('utf-8'))
-    new_map = {}
-    for source in data.get("sources", []):
-        for storage in source.get("tracksStorages", []):
-            tracks = storage.get("tracks", {})
-            for censored_id, uncensored_id in tracks.items():
-                if isinstance(uncensored_id, int):
-                    new_map[str(censored_id)] = uncensored_id
-    CENSOR_MAP = new_map
-    logging.info(f"✅ Загружено {len(CENSOR_MAP)} замен треков из базы FckCensorData.")
-except Exception as e:
-    logging.error(f"⚠️ Не удалось загрузить базу замен треков: {e}")
-    CENSOR_MAP = {}
+        
+        new_map = {}
+        skipped_types = {}
+        for source in data.get("sources", []):
+            for storage in source.get("tracksStorages", []):
+                tracks = storage.get("tracks", {})
+                for censored_id, uncensored_id in tracks.items():
+                    # Принимаем и int, и строку с числом (исправляем главную причину пустой базы)
+                    if isinstance(uncensored_id, int):
+                        new_map[str(censored_id)] = uncensored_id
+                    elif isinstance(uncensored_id, str) and uncensored_id.isdigit():
+                        new_map[str(censored_id)] = int(uncensored_id)
+                    else:
+                        t = type(uncensored_id).__name__
+                        skipped_types[t] = skipped_types.get(t, 0) + 1
+        
+        CENSOR_MAP = new_map
+        logging.info(f"✅ Загружено {len(CENSOR_MAP)} замен треков из базы FckCensorData.")
+        if skipped_types:
+            logging.info(f"⚠️ Пропущено записей другого формата: {skipped_types}")
+        
+        # Показываем пару примеров для отладки в логах Render
+        sample = list(CENSOR_MAP.items())[:3]
+        logging.info(f"📋 Примеры из базы: {sample}")
+        
+    except Exception as e:
+        logging.error(f"⚠️ Не удалось загрузить базу замен треков: {e}")
+        CENSOR_MAP = {}
 
 # ---------- Яндекс.Музыка (синхронно, вызывается через to_thread) ----------
 
@@ -299,57 +315,85 @@ def uncensor_job(token: str, src_kind, progress=None) -> str:
     shorts = src.fetch_tracks() or []
     if not shorts:
         return "В исходном плейлисте нет треков."
+
+    logging.info(f"🔍 uncensor_job: в плейлисте {len(shorts)} треков, в базе {len(CENSOR_MAP)} замен")
+
     items = []
-    replaced = already = unchanged = skipped = 0
+    replaced = already = unchanged = skipped = not_found = 0
+
     for i, short in enumerate(shorts, 1):
         track_id, album_id, available = short_info(short)
         if available is False:
             skipped += 1
             continue
+
         track_id_str = str(track_id)
         chosen_id = track_id
+        chosen_album_id = album_id
+
         if track_id_str in CENSOR_MAP:
             uncensored_id = CENSOR_MAP[track_id_str]
             try:
-                # Запрашиваем конкретный трек по его новому ID
-                found_tracks = client.tracks([uncensored_id])
+                # API принимает и int, и str, но надёжнее привести к int
+                found_tracks = client.tracks([int(uncensored_id)])
                 if found_tracks and len(found_tracks) > 0:
                     alt = found_tracks[0]
-                    if alt.available and alt.albums:
+                    # alt.available может быть None — считаем это "доступен", главное, чтобы не было False
+                    alt_available = getattr(alt, "available", None)
+                    alt_albums = getattr(alt, "albums", None) or []
+                    
+                    if alt_available is not False and alt_albums:
                         chosen_id = alt.id
-                        album_id = alt.albums[0].id
+                        chosen_album_id = alt_albums[0].id
                         replaced += 1
+                        logging.info(f"✅ [{i}] {track_id} → {alt.id} ({getattr(alt, 'title', '?')})")
                     else:
-                        unchanged += 1  # Есть в базе, но недоступен в Я.Музыке
+                        not_found += 1
+                        logging.info(f"⚠️ [{i}] трек {uncensored_id} недоступен или без альбома (available={alt_available})")
                 else:
-                    unchanged += 1
-            except Exception:
-                unchanged += 1  # Ошибка сети/API, оставляем оригинал
+                    not_found += 1
+                    logging.info(f"⚠️ [{i}] трек {uncensored_id} не найден в API")
+            except Exception as e:
+                not_found += 1
+                logging.warning(f"⚠️ [{i}] ошибка при запросе {uncensored_id}: {e}")
+            
             time.sleep(0.2)  # Небольшая задержка, чтобы не превысить лимиты API
         else:
             unchanged += 1
-        if album_id:
-            items.append((chosen_id, album_id))
+
+        if chosen_album_id:
+            items.append((chosen_id, chosen_album_id))
         else:
             skipped += 1
+
         if progress and i % 20 == 0:
-            progress(f"Обрабатываю треки: {i}/{len(shorts)}")
+            progress(f"Обрабатываю треки: {i}/{len(shorts)} (заменено: {replaced})")
+
+    logging.info(f"📊 Итог: заменено={replaced}, без замены={unchanged}, не найдено={not_found}, пропущено={skipped}, к добавлению={len(items)}")
+
     if not items:
         return "Не нашлось доступных треков для добавления."
+
     new_name = f"{src.title} (без цензуры)"
     dst, created = get_or_create_playlist(client, new_name)
-    # Защита от копирования в себя же, если пользователь переименовал исходный в " (без цензуры)"
+    
+    # Защита от копирования в себя же
     if str(dst.kind) == str(src.kind):
-         return "Исходный и целевой плейлист совпадают. Переименуйте исходный плейлист."
+        return "Исходный и целевой плейлист совпадают. Переименуйте исходный плейлист."
+
     added, dup = add_tracks(client, dst, items, progress)
+
     text = f"«{src.title}» → «{dst.title}»" + (" (создан)" if created else " (обновлён)") + "\n"
     text += f"Добавлено треков: {added}"
     if dup:
         text += f", уже были: {dup}"
-    text += f"\n✅ Заменено на версию без цензуры (по базе): {replaced}"
+    text += f"\n✅ Заменено на версию без цензуры: {replaced}"
     text += f"\n➖ Оставлено как есть (нет в базе): {unchanged}"
+    if not_found:
+        text += f"\n⚠️ Было в базе, но не найдено/недоступно в Я.Музыке: {not_found}"
     if skipped:
         text += f"\n⚠️ Пропущено (недоступны/ошибка): {skipped}"
+    
     return text
 
 
