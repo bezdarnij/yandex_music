@@ -41,6 +41,8 @@ from telegram.ext import (
 from yandex_music import Client
 
 logging.basicConfig(level=logging.INFO)
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 YM_TOKEN = os.environ.get("YM_TOKEN")
