@@ -62,7 +62,7 @@ BASE_URL = os.environ.get("RENDER_EXTERNAL_URL") or os.environ["WEBHOOK_BASE_URL
 PORT = int(os.environ.get("PORT", "10000"))
 
 KIND, PLAYLIST, NEWNAME, TITLE, CHOOSE, UPLOAD = range(6)
-MAX_UPLOAD_BYTES = 20 * 1024 * 1024  # лимит Telegram на скачивание файлов ботом
+MAX_UPLOAD_BYTES = 20 * 1024 * 1024
 UPLOAD_PROMPT = (
     "Плейлист: {name}\n"
     "Пришли mp3-файл (до 20 МБ). Можно присылать несколько файлов подряд."
@@ -88,7 +88,6 @@ KIND_KEYBOARD = InlineKeyboardMarkup(
 )
 
 # ---------- Локальная база замен треков (FckCensorData) ----------
-# Теперь храним не просто маппинг ID, а полную информацию: URL, длительность
 CENSOR_MAP = {}
 
 
@@ -105,36 +104,24 @@ def load_censor_map():
             for storage in source.get("tracksStorages", []):
                 url_template = storage.get("urlTemplate", "")
 
-                # Обрабатываем явные записи в tracks
                 for track_id, value in storage.get("tracks", {}).items():
                     if isinstance(value, dict):
                         raw_url = value.get("url", "")
                         if raw_url and not raw_url.startswith("http"):
-                            raw_url = (
-                                url_template.replace("%%", str(raw_url))
-                                if url_template
-                                else ""
-                            )
+                            raw_url = url_template.replace("%%", str(raw_url)) if url_template else ""
                         duration_ms = value.get("durationMs")
                     else:
                         raw_url = value
                         if raw_url and not raw_url.startswith("http"):
-                            raw_url = (
-                                url_template.replace("%%", str(raw_url))
-                                if url_template
-                                else ""
-                            )
+                            raw_url = url_template.replace("%%", str(raw_url)) if url_template else ""
                         duration_ms = None
 
                     if raw_url and raw_url.startswith("http"):
                         new_map[str(track_id)] = {
-                            "url": raw_url
-                            if raw_url.startswith("https")
-                            else "https://" + raw_url,
+                            "url": raw_url if raw_url.startswith("https") else "https://" + raw_url,
                             "durationMs": duration_ms,
                         }
 
-                # Обрабатываем trackIds (только ID, URL из шаблона)
                 if url_template:
                     for item in storage.get("trackIds", []):
                         if isinstance(item, dict):
@@ -147,9 +134,7 @@ def load_censor_map():
                         if track_id and track_id not in new_map:
                             url = url_template.replace("%%", track_id)
                             new_map[track_id] = {
-                                "url": url
-                                if url.startswith("https")
-                                else "https://" + url,
+                                "url": url if url.startswith("https") else "https://" + url,
                                 "durationMs": duration_ms,
                             }
 
@@ -161,12 +146,10 @@ def load_censor_map():
 
 
 # ---------- Кэш загруженных UGC ----------
-# Чтобы не загружать один и тот же трек повторно
 UGC_CACHE_FILE = "ugc_cache.json"
 
 
 def load_ugc_cache() -> dict:
-    """Загружает кэш уже загруженных UGC треков."""
     try:
         if os.path.exists(UGC_CACHE_FILE):
             with open(UGC_CACHE_FILE, "r", encoding="utf-8") as f:
@@ -177,7 +160,6 @@ def load_ugc_cache() -> dict:
 
 
 def save_ugc_cache(cache: dict):
-    """Сохраняет кэш загруженных UGC треков."""
     try:
         with open(UGC_CACHE_FILE, "w", encoding="utf-8") as f:
             json.dump(cache, f, ensure_ascii=False, indent=2)
@@ -187,14 +169,12 @@ def save_ugc_cache(cache: dict):
 
 # ---------- Скачивание и модификация ID3-тегов ----------
 def download_track(url: str, timeout: int = 60) -> bytes:
-    """Скачивает MP3-файл по URL."""
     r = requests.get(url, timeout=timeout)
     r.raise_for_status()
     return r.content
 
 
 def download_cover(url: str, size: str = "800x800") -> bytes:
-    """Скачивает и сжимает обложку до JPEG."""
     if not url:
         return None
     try:
@@ -210,56 +190,43 @@ def download_cover(url: str, size: str = "800x800") -> bytes:
 
 
 def tag_mp3(data: bytes, title: str, artist: str, cover_data: bytes = None) -> bytes:
-    """Вшивает ID3-теги (название, исполнитель, обложка) в MP3."""
     try:
         audio = MP3(BytesIO(data))
-
-        # Если тегов нет, создаём
         if audio.tags is None:
             audio.add_tags()
-
         tags = audio.tags
 
-        # Удаляем старые теги названия и исполнителя
-        if "TIT2" in tags:
-            del tags["TIT2"]
-        if "TPE1" in tags:
-            del tags["TPE1"]
-        if "APIC" in tags:
-            del tags["APIC"]
+        for key in ("TIT2", "TPE1", "APIC"):
+            if key in tags:
+                del tags[key]
 
-        # Добавляем новые
         tags.add(TIT2(encoding=3, text=[title]))
         tags.add(TPE1(encoding=3, text=[artist]))
 
-        # Добавляем обложку, если есть
         if cover_data:
             tags.add(
                 APIC(
                     encoding=3,
                     mime="image/jpeg",
-                    type=3,  # Cover (front)
+                    type=3,
                     desc="Cover",
                     data=cover_data,
                 )
             )
 
-        # Сохраняем в буфер
         output = BytesIO()
         audio.save(output)
         return output.getvalue()
     except Exception as e:
         logging.warning(f"Не удалось вшить ID3-теги: {e}")
-        return data  # Возвращаем оригинал, если не получилось
+        return data
 
 
 # ---------- Загрузка UGC в Яндекс ----------
 def upload_ugc(token: str, playlist_kind: str, name: str, data: bytes, title: str, artist: str) -> str:
-    """Загружает файл как UGC и возвращает ID загруженного трека."""
     client = Client(token).init()
     uid = str(client.me.account.uid)
 
-    # Получаем URL для загрузки
     r = requests.post(
         "https://api.music.yandex.ru/loader/upload-url",
         params={"uid": uid, "playlist-id": f"{uid}:{playlist_kind}", "path": name},
@@ -278,7 +245,6 @@ def upload_ugc(token: str, playlist_kind: str, name: str, data: bytes, title: st
     if not post_target or not ugc_track_id:
         raise RuntimeError("Яндекс не дал адрес для загрузки")
 
-    # Загружаем файл
     mime = mimetypes.guess_type(name)[0] or "audio/mpeg"
     r = requests.post(
         post_target,
@@ -289,7 +255,6 @@ def upload_ugc(token: str, playlist_kind: str, name: str, data: bytes, title: st
     if not r.ok:
         raise RuntimeError(f"Яндекс не принял файл (код {r.status_code})")
 
-    # Устанавливаем название и исполнитель через API (на случай если теги не прочитались)
     try:
         requests.post(
             f"https://api.music.yandex.ru/ugc/tracks/{ugc_track_id}/change",
@@ -308,13 +273,10 @@ def upload_ugc(token: str, playlist_kind: str, name: str, data: bytes, title: st
 
 # ---------- Проверка живых UGC ----------
 def check_alive_ugc(token: str, ugc_ids: list) -> dict:
-    """Проверяет, какие UGC треки ещё живы в Яндекс Музыке."""
     if not ugc_ids:
         return {}
-
     client = Client(token).init()
     alive = {}
-
     for i in range(0, len(ugc_ids), 100):
         chunk = ugc_ids[i : i + 100]
         try:
@@ -327,23 +289,21 @@ def check_alive_ugc(token: str, ugc_ids: list) -> dict:
                     }
         except Exception as e:
             logging.warning(f"Ошибка проверки UGC: {e}")
-
     return alive
 
 
-# ---------- Яндекс.Музыка (синхронно, вызывается через to_thread) ----------
+# ---------- Яндекс.Музыка (синхронно) ----------
 def is_explicit(obj) -> bool:
     return getattr(obj, "content_warning", None) == "explicit"
 
 
 def short_info(short):
-    """Возвращает (id трека, id альбома, доступность) для элемента плейлиста."""
     track_id = getattr(short, "id", None)
     available = getattr(short, "available", None)
     album_id = getattr(short, "album_id", None)
     track = getattr(short, "track", None)
     if track is None and getattr(short, "albums", None):
-        track = short  # это уже полный Track
+        track = short
     if track is None and (available is None or not album_id) and hasattr(short, "fetch_track"):
         try:
             track = short.fetch_track()
@@ -362,7 +322,6 @@ def names(artists) -> str:
 
 
 def search_candidates(token: str, kind: str, query: str):
-    """Ищет в Яндекс.Музыке и возвращает список вариантов для выбора."""
     client = Client(token).init()
     cands = []
     if kind == "album":
@@ -399,14 +358,12 @@ def list_playlists(token: str):
 
 
 def create_playlist(token: str, name: str):
-    """Находит плейлист с таким названием или создаёт новый. Возвращает (kind, title)."""
     client = Client(token).init()
     playlist, _ = get_or_create_playlist(client, name)
     return playlist.kind, playlist.title
 
 
 def upload_mp3(token: str, playlist_kind, name: str, data: bytes) -> str:
-    """Загружает файл как собственный трек пользователя (для режима загрузки от пользователя)."""
     client = Client(token).init()
     uid = str(client.me.account.uid)
     r = requests.post(
@@ -447,36 +404,49 @@ def get_or_create_playlist(client: Client, name: str):
 
 
 def add_tracks(client: Client, playlist, items, progress=None):
-    """items: список (track_id, album_id). Пропускает те, что уже в плейлисте."""
+    """items: список (track_id, album_id). Пропускает те, что уже в плейлисте.
+    Если album_id равен None или пустой строке — это UGC-трек, используем change-relative напрямую."""
     existing = {str(t.id) for t in (playlist.fetch_tracks() or [])}
     added = skipped = 0
+    uid = str(client.me.account.uid)
+
     for track_id, album_id in items:
         if str(track_id) in existing:
             skipped += 1
             continue
+
         playlist = refresh(client, playlist)
-        playlist.insert_track(track_id, album_id, at=playlist.track_count)
+
+        if album_id:
+            playlist.insert_track(track_id, album_id, at=playlist.track_count)
+        else:
+            diff = [{"op": "insert", "at": playlist.track_count, "tracks": [{"id": str(track_id)}]}]
+            try:
+                requests.post(
+                    f"https://api.music.yandex.ru/users/{uid}/playlists/{playlist.kind}/change-relative",
+                    data={"diff": json.dumps(diff), "revision": playlist.revision},
+                    headers={"Authorization": f"OAuth {client.token}"},
+                    timeout=30,
+                )
+            except Exception as e:
+                logging.warning(f"Ошибка добавления UGC-трека: {e}")
+
         existing.add(str(track_id))
         added += 1
         if progress and added % 20 == 0:
             progress(f"Добавляю в плейлист: {added}/{len(items)}")
-        time.sleep(0.3)  # чтобы не словить ограничение
+        time.sleep(0.3)
+
     return added, skipped
 
 
 def run_job(token: str, kind: str, cand: dict, playlist_kind, new_name) -> str:
-    """Добавляет выбранный вариант (трек или альбом целиком) в плейлист."""
     client = Client(token).init()
     if kind == "album":
         full = client.albums_with_tracks(cand["id"])
         if not full:
             return "Альбом не найден."
-        items = [
-            (t.id, full.id)
-            for volume in (full.volumes or [])
-            for t in volume
-            if t.available
-        ]
+        items = [(t.id, full.id) for volume in (full.volumes or []) for t in volume if t.available]
         label = f"Альбом: {cand['label']}"
     else:
         items = [(cand["id"], cand["album_id"])]
@@ -498,7 +468,6 @@ def run_job(token: str, kind: str, cand: dict, playlist_kind, new_name) -> str:
 
 
 def copy_job(token: str, src_kind, dst_kind, new_name, progress=None) -> str:
-    """Копирует все треки из исходного плейлиста в целевой."""
     client = Client(token).init()
     if not new_name and str(src_kind) == str(dst_kind):
         return "Исходный и целевой плейлист совпадают."
@@ -537,7 +506,6 @@ def copy_job(token: str, src_kind, dst_kind, new_name, progress=None) -> str:
 
 
 def uncensor_job(token: str, src_kind, progress=None) -> str:
-    """Создаёт копию плейлиста с загрузкой замен из базы как UGC (как в inject.js)."""
     client = Client(token).init()
     src = get_playlist(client, src_kind)
     shorts = src.fetch_tracks() or []
@@ -545,12 +513,9 @@ def uncensor_job(token: str, src_kind, progress=None) -> str:
     if not shorts:
         return "В исходном плейлисте нет треков."
 
-    # Загружаем кэш UGC
     ugc_cache = load_ugc_cache()
-
-    # Собираем информацию о треках
-    items = []  # финальный список для добавления в плейлист: [(id, album_id), ...]
-    ugc_items = []  # треки, которые нужно загрузить как UGC
+    items = []
+    ugc_items = []
     unchanged = 0
     skipped = 0
 
@@ -563,12 +528,10 @@ def uncensor_job(token: str, src_kind, progress=None) -> str:
 
         track_id_str = str(track_id)
 
-        # Проверяем, есть ли замена в базе
         if track_id_str in CENSOR_MAP:
             replacement = CENSOR_MAP[track_id_str]
             url = replacement["url"]
 
-            # Получаем метаданные трека
             track = getattr(short, "track", None)
             if track is None and hasattr(short, "fetch_track"):
                 try:
@@ -595,7 +558,6 @@ def uncensor_job(token: str, src_kind, progress=None) -> str:
                 }
             )
         else:
-            # Обычный трек — добавляем как есть
             if album_id:
                 items.append({"id": track_id_str, "album_id": str(album_id), "ugc": False})
             else:
@@ -608,20 +570,17 @@ def uncensor_job(token: str, src_kind, progress=None) -> str:
     if not items and not ugc_items:
         return "Не нашлось доступных треков для добавления."
 
-    # Создаём или находим плейлист
     new_name = f"{src.title} (без цензуры)"
     dst, created = get_or_create_playlist(client, new_name)
 
     if str(dst.kind) == str(src.kind):
         return "Исходный и целевой плейлист совпадают. Переименуйте исходный плейлист."
 
-    # Обрабатываем UGC треки
     uploaded = 0
     reused = 0
     failed = 0
 
     if ugc_items:
-        # Проверяем, какие UGC уже загружены и живы
         known_ugc_ids = [
             ugc_cache[item["src_id"]]["ugc_id"]
             for item in ugc_items
@@ -632,17 +591,13 @@ def uncensor_job(token: str, src_kind, progress=None) -> str:
         for i, item in enumerate(ugc_items, 1):
             src_id = item["src_id"]
 
-            # Проверяем кэш
             if src_id in ugc_cache and ugc_cache[src_id]["url"] == item["url"]:
                 ugc_id = ugc_cache[src_id]["ugc_id"]
 
-                # Проверяем, жив ли трек
                 if ugc_id in alive:
-                    # Трек жив, используем его
                     items.append({"id": ugc_id, "album_id": None, "ugc": True})
                     reused += 1
 
-                    # Проверяем, нужно ли обновить метаданные
                     now = alive[ugc_id]
                     if now["title"] != item["title"] or now["artist"] != item["artist"]:
                         try:
@@ -659,36 +614,25 @@ def uncensor_job(token: str, src_kind, progress=None) -> str:
                             pass
                     continue
 
-            # Нужно загрузить заново
             try:
                 if progress:
                     progress(f"Загружаю треки без цензуры: {i}/{len(ugc_items)}")
 
-                # Скачиваем MP3
                 mp3_data = download_track(item["url"])
-
-                # Скачиваем обложку
                 cover_data = download_cover(item["cover_uri"])
-
-                # Вшиваем ID3-теги
                 mp3_data = tag_mp3(mp3_data, item["title"], item["artist"], cover_data)
 
-                # Формируем имя файла (без запрещённых символов)
                 safe_name = re.sub(r'[/:*?"<>|]', " ", f"{item['artist']} - {item['title']}")
                 file_name = safe_name[:120] + ".mp3"
 
-                # Загружаем как UGC
                 ugc_id = upload_ugc(
                     token, dst.kind, file_name, mp3_data, item["title"], item["artist"]
                 )
 
-                # Сохраняем в кэш
                 ugc_cache[src_id] = {"ugc_id": ugc_id, "url": item["url"]}
-
                 items.append({"id": ugc_id, "album_id": None, "ugc": True})
                 uploaded += 1
 
-                # Сохраняем кэш после каждой загрузки
                 save_ugc_cache(ugc_cache)
 
             except Exception as e:
@@ -696,13 +640,12 @@ def uncensor_job(token: str, src_kind, progress=None) -> str:
                 failed += 1
                 continue
 
-            time.sleep(0.5)  # Задержка между загрузками
+            time.sleep(0.5)
 
         ugc_success = len(ugc_items) - failed
     else:
         ugc_success = 0
 
-    # Добавляем треки в плейлист (только те, у которых есть album_id или UGC)
     track_items = [
         (item["id"], item["album_id"])
         for item in items
@@ -710,7 +653,6 @@ def uncensor_job(token: str, src_kind, progress=None) -> str:
     ]
     added, dup = add_tracks(client, dst, track_items, progress)
 
-    # Формируем отчёт
     text = f"«{src.title}» → «{dst.title}»" + (" (создан)" if created else " (обновлён)") + "\n"
     text += f"Добавлено треков: {added}"
     if dup:
@@ -730,7 +672,6 @@ def uncensor_job(token: str, src_kind, progress=None) -> str:
 
 # ---------- Telegram-диалог ----------
 async def only_owner(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Все апдейты не от разрешённых ID отбрасываются до любых обработчиков."""
     user = update.effective_user
     if not user or user.id not in OWNER_IDS:
         raise ApplicationHandlerStop
@@ -758,7 +699,6 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def to_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Кнопка «В главное меню»."""
     query = update.callback_query
     await query.answer()
     context.user_data.clear()
@@ -805,7 +745,6 @@ async def got_kind(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def got_source(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Шаг копирования: выбран исходный плейлист, теперь выбираем целевой."""
     query = update.callback_query
     await query.answer()
     ud = context.user_data
@@ -880,7 +819,6 @@ async def got_playlist(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text("Напиши название нового плейлиста:", reply_markup=BACK_KEYBOARD)
         return NEWNAME
 
-    # Обработка выбора исходного плейлиста для режима "без цензуры"
     if query.data.startswith("uncensor_src:"):
         if "playlists" not in ud:
             await query.edit_message_text("Диалог сбросился.", reply_markup=BACK_KEYBOARD)
@@ -891,7 +829,6 @@ async def got_playlist(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return await do_uncensor(update, context, query.message, value)
 
-    # Обработка обычного копирования
     if ud.get("kind") == "copy":
         if "src_kind" not in ud:
             await query.edit_message_text("Диалог сбросился.", reply_markup=BACK_KEYBOARD)
@@ -899,7 +836,6 @@ async def got_playlist(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text("Копирую, это может занять несколько минут...")
         return await do_copy(update, context, query.message, value, None)
 
-    # Обработка загрузки mp3: плейлист выбран, ждём файлы
     if ud.get("kind") == "upload":
         ud["playlist_kind"] = value
         name = ud.get("playlists", {}).get(value, "плейлист")
@@ -907,7 +843,6 @@ async def got_playlist(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text(UPLOAD_PROMPT.format(name=name), reply_markup=BACK_KEYBOARD)
         return UPLOAD
 
-    # Обработка добавления трека/альбома
     ud["playlist_kind"] = value
     name = ud.get("playlists", {}).get(value, "плейлист")
     await query.edit_message_text(
@@ -954,7 +889,6 @@ async def got_newname(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def got_title(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Ищет по введённому названию и показывает варианты кнопками."""
     ud = context.user_data
     if "kind" not in ud:
         await update.message.reply_text("Диалог сбросился.", reply_markup=BACK_KEYBOARD)
@@ -1029,7 +963,6 @@ def upload_name(msg) -> str:
 
 
 async def got_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Принимает mp3 от пользователя и загружает его в выбранный плейлист."""
     ud = context.user_data
     msg = update.message
     if ud.get("kind") != "upload" or "playlist_kind" not in ud:
@@ -1077,14 +1010,12 @@ async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def stale(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Сервис на бесплатном Render засыпает и забывает шаги диалога."""
     if update.callback_query:
         await update.callback_query.answer()
     await update.effective_chat.send_message("Диалог сбросился. Нажми /start.")
 
 
 def main():
-    # Загружаем базу замен при старте приложения
     load_censor_map()
     app = Application.builder().token(BOT_TOKEN).build()
 
