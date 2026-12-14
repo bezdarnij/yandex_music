@@ -17,10 +17,13 @@ Telegram-бот (только для владельцев): добавляет �
 import asyncio
 import json
 import logging
+import mimetypes
 import os
+import re
 import time
 import urllib.request
 
+import requests
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
     Application,
@@ -54,10 +57,15 @@ WEBHOOK_SECRET = os.environ["WEBHOOK_SECRET"]
 BASE_URL = os.environ.get("RENDER_EXTERNAL_URL") or os.environ["WEBHOOK_BASE_URL"]
 PORT = int(os.environ.get("PORT", "10000"))
 
-KIND, PLAYLIST, NEWNAME, TITLE, CHOOSE = range(5)
+KIND, PLAYLIST, NEWNAME, TITLE, CHOOSE, UPLOAD = range(6)
+MAX_UPLOAD_BYTES = 20 * 1024 * 1024  # лимит Telegram на скачивание файлов ботом
+UPLOAD_PROMPT = (
+    "Плейлист: {name}\n"
+    "Пришли mp3-файл (до 20 МБ). Можно присылать несколько файлов подряд."
+)
 MAX_PLAYLIST_BUTTONS = 40
 MAX_RESULTS = 8
-KIND_PATTERN = "^kind:(track|album|copy|uncensor)$"
+KIND_PATTERN = "^kind:(track|album|copy|uncensor|upload)$"
 
 BACK_BUTTON = InlineKeyboardButton("⬅️ В главное меню", callback_data="menu")
 BACK_KEYBOARD = InlineKeyboardMarkup([[BACK_BUTTON]])
@@ -72,41 +80,36 @@ KIND_KEYBOARD = InlineKeyboardMarkup(
             InlineKeyboardButton("📋 Копировать плейлист", callback_data="kind:copy"),
             InlineKeyboardButton("🔓 Плейлист без цензуры", callback_data="kind:uncensor"),
         ],
+        [InlineKeyboardButton("🎵 Загрузить mp3", callback_data="kind:upload")],
     ]
 )
 
-
 # ---------- Локальная база замен треков (FckCensorData) ----------
+
 CENSOR_MAP = {}
 
 def load_censor_map():
     """Загружает маппинг цензурных треков в нецензурные из открытой базы GitHub."""
     global CENSOR_MAP
     try:
-        # Используем list.json, так как он содержит полные маппинги в виде URL
-        url = "https://raw.githubusercontent.com/Hazzz895/FckCensorData/main/list.json"
+        url = "https://raw.githubusercontent.com/Hazzz895/FckCensorData/main/list_v2.json"
         with urllib.request.urlopen(url, timeout=15) as response:
             data = json.loads(response.read().decode('utf-8'))
         
         new_map = {}
-        tracks_data = data.get("tracks", {})
-        for censored_id, url_val in tracks_data.items():
-            if isinstance(url_val, str) and url_val.startswith("https://"):
-                # Извлекаем ID нецензурного трека из конца URL (например, .../tracks/149665384)
-                uncensored_id = url_val.rstrip('/').split('/')[-1]
-                if uncensored_id.isdigit():
-                    new_map[str(censored_id)] = int(uncensored_id)
+        for source in data.get("sources", []):
+            for storage in source.get("tracksStorages", []):
+                tracks = storage.get("tracks", {})
+                for censored_id, uncensored_id in tracks.items():
+                    if isinstance(uncensored_id, int):
+                        new_map[str(censored_id)] = uncensored_id
         
         CENSOR_MAP = new_map
-        logging.info(f"✅ Загружено {len(CENSOR_MAP)} замен треков из базы FckCensorData (list.json).")
-        
-        # Показываем пару примеров для отладки в логах Render
-        sample = list(CENSOR_MAP.items())[:3]
-        logging.info(f"📋 Примеры из базы: {sample}")
-        
+        logging.info(f"✅ Загружено {len(CENSOR_MAP)} замен треков из базы FckCensorData.")
     except Exception as e:
         logging.error(f"⚠️ Не удалось загрузить базу замен треков: {e}")
         CENSOR_MAP = {}
+
 
 # ---------- Яндекс.Музыка (синхронно, вызывается через to_thread) ----------
 
@@ -180,6 +183,40 @@ def search_candidates(token: str, kind: str, query: str):
 def list_playlists(token: str):
     client = Client(token).init()
     return [(p.kind, p.title) for p in client.users_playlists_list()]
+
+
+def create_playlist(token: str, name: str):
+    """Находит плейлист с таким названием или создаёт новый. Возвращает (kind, title)."""
+    client = Client(token).init()
+    playlist, _ = get_or_create_playlist(client, name)
+    return playlist.kind, playlist.title
+
+
+def upload_mp3(token: str, playlist_kind, name: str, data: bytes) -> str:
+    """Загружает файл как собственный трек пользователя и кладёт его в плейлист.
+    Сайт Яндекс.Музыки делает это в два шага: сначала просит адрес, потом отправляет туда файл."""
+    client = Client(token).init()
+    uid = str(client.me.account.uid)
+
+    r = requests.post(
+        "https://api.music.yandex.ru/loader/upload-url",
+        params={"uid": uid, "playlist-id": f"{uid}:{playlist_kind}", "path": name},
+        headers={"Authorization": f"OAuth {token}"},
+        timeout=60,
+    )
+    r.raise_for_status()
+    post_target = r.json()["post-target"]
+
+    mime = mimetypes.guess_type(name)[0] or "audio/mpeg"
+    r = requests.post(
+        post_target,
+        files={"file": (name, data, mime)},
+        headers={"Origin": "https://music.yandex.ru", "Referer": "https://music.yandex.ru/"},
+        timeout=180,
+    )
+    if not r.ok:
+        raise RuntimeError(f"Яндекс не принял файл (код {r.status_code})")
+    return "ok"
 
 
 def refresh(client: Client, playlist):
@@ -309,10 +346,8 @@ def uncensor_job(token: str, src_kind, progress=None) -> str:
     if not shorts:
         return "В исходном плейлисте нет треков."
 
-    logging.info(f"🔍 uncensor_job: в плейлисте {len(shorts)} треков, в базе {len(CENSOR_MAP)} замен")
-
     items = []
-    replaced = already = unchanged = skipped = not_found = 0
+    replaced = already = unchanged = skipped = 0
 
     for i, short in enumerate(shorts, 1):
         track_id, album_id, available = short_info(short)
@@ -322,47 +357,36 @@ def uncensor_job(token: str, src_kind, progress=None) -> str:
 
         track_id_str = str(track_id)
         chosen_id = track_id
-        chosen_album_id = album_id
 
         if track_id_str in CENSOR_MAP:
             uncensored_id = CENSOR_MAP[track_id_str]
             try:
-                # API принимает и int, и str, но надёжнее привести к int
-                found_tracks = client.tracks([int(uncensored_id)])
+                # Запрашиваем конкретный трек по его новому ID
+                found_tracks = client.tracks([uncensored_id])
                 if found_tracks and len(found_tracks) > 0:
                     alt = found_tracks[0]
-                    # alt.available может быть None — считаем это "доступен", главное, чтобы не было False
-                    alt_available = getattr(alt, "available", None)
-                    alt_albums = getattr(alt, "albums", None) or []
-                    
-                    if alt_available is not False and alt_albums:
+                    if alt.available and alt.albums:
                         chosen_id = alt.id
-                        chosen_album_id = alt_albums[0].id
+                        album_id = alt.albums[0].id
                         replaced += 1
-                        logging.info(f"✅ [{i}] {track_id} → {alt.id} ({getattr(alt, 'title', '?')})")
                     else:
-                        not_found += 1
-                        logging.info(f"⚠️ [{i}] трек {uncensored_id} недоступен или без альбома (available={alt_available})")
+                        unchanged += 1  # Есть в базе, но недоступен в Я.Музыке
                 else:
-                    not_found += 1
-                    logging.info(f"⚠️ [{i}] трек {uncensored_id} не найден в API")
-            except Exception as e:
-                not_found += 1
-                logging.warning(f"⚠️ [{i}] ошибка при запросе {uncensored_id}: {e}")
+                    unchanged += 1
+            except Exception:
+                unchanged += 1  # Ошибка сети/API, оставляем оригинал
             
             time.sleep(0.2)  # Небольшая задержка, чтобы не превысить лимиты API
         else:
             unchanged += 1
 
-        if chosen_album_id:
-            items.append((chosen_id, chosen_album_id))
+        if album_id:
+            items.append((chosen_id, album_id))
         else:
             skipped += 1
 
         if progress and i % 20 == 0:
-            progress(f"Обрабатываю треки: {i}/{len(shorts)} (заменено: {replaced})")
-
-    logging.info(f"📊 Итог: заменено={replaced}, без замены={unchanged}, не найдено={not_found}, пропущено={skipped}, к добавлению={len(items)}")
+            progress(f"Обрабатываю треки: {i}/{len(shorts)}")
 
     if not items:
         return "Не нашлось доступных треков для добавления."
@@ -370,9 +394,9 @@ def uncensor_job(token: str, src_kind, progress=None) -> str:
     new_name = f"{src.title} (без цензуры)"
     dst, created = get_or_create_playlist(client, new_name)
     
-    # Защита от копирования в себя же
+    # Защита от копирования в себя же, если пользователь переименовал исходный в " (без цензуры)"
     if str(dst.kind) == str(src.kind):
-        return "Исходный и целевой плейлист совпадают. Переименуйте исходный плейлист."
+         return "Исходный и целевой плейлист совпадают. Переименуйте исходный плейлист."
 
     added, dup = add_tracks(client, dst, items, progress)
 
@@ -380,13 +404,10 @@ def uncensor_job(token: str, src_kind, progress=None) -> str:
     text += f"Добавлено треков: {added}"
     if dup:
         text += f", уже были: {dup}"
-    text += f"\n✅ Заменено на версию без цензуры: {replaced}"
+    text += f"\n✅ Заменено на версию без цензуры (по базе): {replaced}"
     text += f"\n➖ Оставлено как есть (нет в базе): {unchanged}"
-    if not_found:
-        text += f"\n⚠️ Было в базе, но не найдено/недоступно в Я.Музыке: {not_found}"
     if skipped:
         text += f"\n⚠️ Пропущено (недоступны/ошибка): {skipped}"
-    
     return text
 
 
@@ -463,7 +484,10 @@ async def got_kind(update: Update, context: ContextTypes.DEFAULT_TYPE):
         rows = playlist_rows(ud["playlists"], "pl")
         rows.append([InlineKeyboardButton("➕ Создать новый плейлист", callback_data="pl:new")])
         rows.append([BACK_BUTTON])
-        await query.edit_message_text("В какой плейлист добавить?", reply_markup=InlineKeyboardMarkup(rows))
+        await query.edit_message_text(
+            "В какой плейлист загрузить?" if kind == "upload" else "В какой плейлист добавить?",
+            reply_markup=InlineKeyboardMarkup(rows),
+        )
     return PLAYLIST
 
 
@@ -564,6 +588,14 @@ async def got_playlist(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text("Копирую, это может занять несколько минут...")
         return await do_copy(update, context, query.message, value, None)
 
+    # Обработка загрузки mp3: плейлист выбран, ждём файлы
+    if ud.get("kind") == "upload":
+        ud["playlist_kind"] = value
+        name = ud.get("playlists", {}).get(value, "плейлист")
+        ud["playlist_name"] = name
+        await query.edit_message_text(UPLOAD_PROMPT.format(name=name), reply_markup=BACK_KEYBOARD)
+        return UPLOAD
+
     # Обработка добавления трека/альбома
     ud["playlist_kind"] = value
     name = ud.get("playlists", {}).get(value, "плейлист")
@@ -592,6 +624,22 @@ async def got_newname(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return KIND
         msg = await update.message.reply_text("Копирую, это может занять несколько минут...")
         return await do_copy(update, context, msg, None, ud["new_name"])
+
+    if ud.get("kind") == "upload":
+        try:
+            pk, title = await asyncio.to_thread(
+                create_playlist, ym_token(update.effective_user.id), ud["new_name"]
+            )
+        except Exception as e:
+            logging.exception("create playlist failed")
+            await update.message.reply_text(
+                f"Не получилось создать плейлист: {e}", reply_markup=BACK_KEYBOARD
+            )
+            return NEWNAME
+        ud["playlist_kind"] = str(pk)
+        ud["playlist_name"] = title
+        await update.message.reply_text(UPLOAD_PROMPT.format(name=title), reply_markup=BACK_KEYBOARD)
+        return UPLOAD
 
     await update.message.reply_text(title_prompt(ud["kind"]), reply_markup=BACK_KEYBOARD)
     return TITLE
@@ -662,6 +710,61 @@ async def got_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     return KIND
 
 
+def upload_name(msg) -> str:
+    media = msg.audio or msg.document
+    name = (getattr(media, "file_name", None) or "").strip()
+    if not name and msg.audio:
+        name = f"{msg.audio.performer or ''} - {msg.audio.title or ''}".strip(" -")
+    name = name or "track"
+    if not re.search(r"\.(mp3|m4a|flac|ogg|wav|aac)$", name, re.I):
+        name += ".mp3"
+    return name
+
+
+async def got_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Принимает mp3 от пользователя и загружает его в выбранный плейлист."""
+    ud = context.user_data
+    msg = update.message
+    if ud.get("kind") != "upload" or "playlist_kind" not in ud:
+        await msg.reply_text("Диалог сбросился.", reply_markup=BACK_KEYBOARD)
+        return KIND
+
+    media = msg.audio or msg.document
+    name = upload_name(msg)
+    if (media.file_size or 0) > MAX_UPLOAD_BYTES:
+        await msg.reply_text(
+            f"«{name}» больше 20 МБ, Telegram не даёт боту скачать такие файлы.",
+            reply_markup=BACK_KEYBOARD,
+        )
+        return UPLOAD
+
+    status = await msg.reply_text(f"Загружаю «{name}»...")
+    try:
+        tg_file = await media.get_file()
+        data = bytes(await tg_file.download_as_bytearray())
+        await asyncio.to_thread(
+            upload_mp3, ym_token(update.effective_user.id), ud["playlist_kind"], name, data
+        )
+        text = (
+            f"✅ Загружено: {name}\n"
+            f"Плейлист «{ud.get('playlist_name', 'плейлист')}». "
+            "Трек появится в нём через несколько секунд.\n\n"
+            "Можешь прислать следующий файл."
+        )
+    except Exception as e:
+        logging.exception("upload failed")
+        text = f"Ошибка загрузки «{name}»: {e}"
+    await status.edit_text(text, reply_markup=BACK_KEYBOARD)
+    return UPLOAD
+
+
+async def upload_hint(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "Пришли mp3-файл или нажми «В главное меню».", reply_markup=BACK_KEYBOARD
+    )
+    return UPLOAD
+
+
 async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.clear()
     await update.message.reply_text("Отменено. /start чтобы начать заново.")
@@ -699,6 +802,10 @@ def main():
             CHOOSE: [
                 CallbackQueryHandler(got_choice, pattern=r"^c:\d+$"),
                 MessageHandler(filters.TEXT & ~filters.COMMAND, got_title),
+            ],
+            UPLOAD: [
+                MessageHandler(filters.AUDIO | filters.Document.AUDIO, got_file),
+                MessageHandler(filters.TEXT & ~filters.COMMAND, upload_hint),
             ],
         },
         fallbacks=[
