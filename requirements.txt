@@ -1,2 +1,4 @@
 yandex-music
 python-telegram-bot[webhooks]>=21
+requests
+mutagen
