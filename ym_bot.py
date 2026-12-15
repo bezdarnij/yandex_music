@@ -11,6 +11,7 @@ import mimetypes
 import os
 import re
 import time
+import urllib.parse
 import urllib.request
 import requests
 from io import BytesIO
@@ -177,33 +178,51 @@ def download_cover(url: str, size: str = "800x800") -> bytes:
         return None
 
 
-def process_audio(data: bytes, title: str, artist: str, cover_data: bytes = None):
+def process_audio(data: bytes, title: str, artist: str, cover_data: bytes = None, url: str = ""):
     """
     Определяет формат аудио, вшивает теги и возвращает (данные, расширение, mime-тип).
-    Жестко отвергает неаудио-файлы, чтобы Яндекс не помечал их как "Трек недоступен".
     """
     # 1. Защита от HTML-страниц и пустых файлов
-    if len(data) < 10000 or data.startswith(b'<') or data.startswith(b'404:'):
-        raise ValueError("Скачанный файл слишком мал или является HTML-страницей, а не аудио")
+    if len(data) < 10000:
+        raise ValueError(f"Скачанный файл слишком мал ({len(data)} байт), возможно, это не аудио")
+    
+    # Проверяем первые 500 байт на признаки HTML или текста ошибки
+    header = data[:500].lower()
+    if header.startswith(b'<') or b'html' in header or b'404' in header or b'not found' in header or b'access denied' in header:
+        raise ValueError("Скачанный файл похож на HTML-страницу ошибки, а не на аудио")
 
     try:
-        # Mutagen автоматически определит формат (MP3, FLAC, M4A и т.д.)
         audio = MutagenFile(BytesIO(data))
         if audio is None:
-            raise ValueError("Mutagen не смог распознать формат аудиофайла (возможно, он поврежден)")
+            raise ValueError("Mutagen не смог распознать формат аудиофайла")
 
-        # Определяем расширение и MIME-тип
-        if "MP3" in str(type(audio)):
+        type_str = str(type(audio)).lower()
+        
+        # Определяем расширение и MIME-тип на основе типа файла mutagen
+        if "mp3" in type_str:
             ext, mime = ".mp3", "audio/mpeg"
-        elif "FLAC" in str(type(audio)):
+        elif "flac" in type_str:
             ext, mime = ".flac", "audio/flac"
-        elif "MP4" in str(type(audio)):
+        elif "mp4" in type_str or "m4a" in type_str:
             ext, mime = ".m4a", "audio/mp4"
+        elif "ogg" in type_str or "vorbis" in type_str:
+            ext, mime = ".ogg", "audio/ogg"
+        elif "wav" in type_str:
+            ext, mime = ".wav", "audio/wav"
         else:
-            ext, mime = ".mp3", "audio/mpeg"  # Фолбек
+            # Фолбек: пробуем угадать по расширению в URL
+            url_path = urllib.parse.urlparse(url).path.lower()
+            if url_path.endswith(".flac"):
+                ext, mime = ".flac", "audio/flac"
+            elif url_path.endswith(".m4a") or url_path.endswith(".mp4"):
+                ext, mime = ".m4a", "audio/mp4"
+            elif url_path.endswith(".ogg"):
+                ext, mime = ".ogg", "audio/ogg"
+            else:
+                ext, mime = ".mp3", "audio/mpeg"
 
         # Вшиваем теги
-        if "MP3" in str(type(audio)):
+        if "mp3" in type_str:
             if audio.tags is None:
                 audio.add_tags()
             for key in ("TIT2", "TPE1", "APIC"):
@@ -214,7 +233,7 @@ def process_audio(data: bytes, title: str, artist: str, cover_data: bytes = None
             if cover_data:
                 audio.tags.add(APIC(encoding=3, mime="image/jpeg", type=3, desc="Cover", data=cover_data))
         else:
-            # Для FLAC и M4A используем простые теги
+            # Для FLAC, MP4, OGG используем стандартные теги mutagen
             audio["title"] = title
             audio["artist"] = artist
 
@@ -223,7 +242,6 @@ def process_audio(data: bytes, title: str, artist: str, cover_data: bytes = None
         return output.getvalue(), ext, mime
 
     except Exception as e:
-        # Не возвращаем "как есть", если не вышло, чтобы не слать мусор в Яндекс
         raise ValueError(f"Ошибка обработки аудио: {e}")
 
 
@@ -250,7 +268,8 @@ def upload_ugc(token: str, playlist_kind: str, name: str, data: bytes, title: st
     if not post_target or not ugc_track_id:
         raise RuntimeError("Яндекс не дал адрес для загрузки")
 
-    # Используем корректный MIME-тип, определённый функцией process_audio
+    logging.info(f"Загрузка UGC: name='{name}', mime='{mime}', size={len(data)} bytes")
+
     r = requests.post(
         post_target,
         files={"file": (name, data, mime)},
@@ -258,7 +277,8 @@ def upload_ugc(token: str, playlist_kind: str, name: str, data: bytes, title: st
         timeout=180,
     )
     if not r.ok:
-        raise RuntimeError(f"Яндекс не принял файл (код {r.status_code})")
+        error_detail = r.text[:200] if r.text else "No details"
+        raise RuntimeError(f"Яндекс не принял файл (код {r.status_code}). Детали: {error_detail}")
 
     try:
         requests.post(
@@ -624,13 +644,11 @@ def uncensor_job(token: str, src_kind, progress=None) -> str:
                 raw_data = download_track(item["url"])
                 cover_data = download_cover(item["cover_uri"])
                 
-                # process_audio вернёт корректные данные, расширение и mime-тип
-                # или выбросит понятную ошибку, если файл не является аудио
+                # Передаем URL, чтобы функция могла использовать его для определения формата
                 processed_data, file_ext, file_mime = process_audio(
-                    raw_data, item["title"], item["artist"], cover_data
+                    raw_data, item["title"], item["artist"], cover_data, item["url"]
                 )
 
-                # Доп. защита: Яндекс может тихо отклонить файлы > 50 МБ
                 if len(processed_data) > 50 * 1024 * 1024:
                     raise ValueError(f"Файл слишком большой ({len(processed_data) // 1024 // 1024} МБ), Яндекс его отклонит")
 
@@ -648,12 +666,10 @@ def uncensor_job(token: str, src_kind, progress=None) -> str:
                 save_ugc_cache(ugc_cache)
 
             except Exception as e:
-                # ТЕПЕРЬ МЫ ВИДИМ, КАКОЙ ИМЕННО ТРЕК НЕ ЗАГРУЗИЛСЯ И ПОЧЕМУ
                 logging.error(f"❌ Ошибка загрузки UGC для трека '{item['title']}': {e}")
                 failed += 1
                 continue
 
-            # УВЕЛИЧЕНА ПАУЗА: 1.5 секунды вместо 0.5, чтобы Яндекс успевал обработать UGC
             time.sleep(1.5)
 
         ugc_success = len(ugc_items) - failed
