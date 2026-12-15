@@ -3,20 +3,11 @@ Telegram-бот (только для владельцев): добавляет �
 копирует плейлисты и создаёт версии плейлистов без цензуры по базе FckCensorData.
 При добавлении сингла или альбома можно выбрать конкретный вариант из результатов поиска.
 Работает через вебхук, рассчитан на бесплатный веб-сервис Render.
-
-Переменные окружения (задаются в настройках Render, в код их не писать):
-    BOT_TOKEN       токен бота от @BotFather
-    YM_TOKEN        токен Яндекс.Музыки (общий для всех владельцев)
-    YM_TOKEN_<id>   необязательно: личный токен для конкретного Telegram ID,
-                    например YM_TOKEN_123456789; он главнее общего YM_TOKEN
-    OWNER_IDS       Telegram ID через запятую, например 111111111,222222222;
-                    бот отвечает только им
-    WEBHOOK_SECRET  любая случайная строка из латинских букв, цифр, _ и -
-    RENDER_EXTERNAL_URL  Render задаёт сам
 """
 import asyncio
 import json
 import logging
+import mimetypes
 import os
 import re
 import time
@@ -49,7 +40,6 @@ OWNER_IDS = {int(x) for x in os.environ["OWNER_IDS"].replace(" ", "").split(",")
 
 
 def ym_token(user_id: int) -> str:
-    """Токен Яндекс.Музыки: личный YM_TOKEN_<id>, иначе общий YM_TOKEN."""
     token = os.environ.get(f"YM_TOKEN_{user_id}") or YM_TOKEN
     if not token:
         raise RuntimeError(f"Для твоего ID ({user_id}) не задан токен Яндекс.Музыки")
@@ -91,7 +81,6 @@ CENSOR_MAP = {}
 
 
 def load_censor_map():
-    """Загружает базу замен из GitHub с URL-адресами для скачивания."""
     global CENSOR_MAP
     try:
         url = "https://raw.githubusercontent.com/fcensor-data/FkCensorData/main/list_v2.json"
@@ -191,16 +180,17 @@ def download_cover(url: str, size: str = "800x800") -> bytes:
 def process_audio(data: bytes, title: str, artist: str, cover_data: bytes = None):
     """
     Определяет формат аудио, вшивает теги и возвращает (данные, расширение, mime-тип).
+    Жестко отвергает неаудио-файлы, чтобы Яндекс не помечал их как "Трек недоступен".
     """
-    # 1. Защита от скачивания HTML-страницы вместо аудио (ошибка 404/403 от GitHub)
-    if data.startswith(b'<') or data.startswith(b'404:'):
-        raise ValueError("По ссылке скачалась HTML-страница, а не аудиофайл (ссылка могла устареть)")
+    # 1. Защита от HTML-страниц и пустых файлов
+    if len(data) < 10000 or data.startswith(b'<') or data.startswith(b'404:'):
+        raise ValueError("Скачанный файл слишком мал или является HTML-страницей, а не аудио")
 
     try:
         # Mutagen автоматически определит формат (MP3, FLAC, M4A и т.д.)
         audio = MutagenFile(BytesIO(data))
         if audio is None:
-            raise ValueError("Не удалось распознать формат аудиофайла")
+            raise ValueError("Mutagen не смог распознать формат аудиофайла (возможно, он поврежден)")
 
         # Определяем расширение и MIME-тип
         if "MP3" in str(type(audio)):
@@ -227,22 +217,18 @@ def process_audio(data: bytes, title: str, artist: str, cover_data: bytes = None
             # Для FLAC и M4A используем простые теги
             audio["title"] = title
             audio["artist"] = artist
-            # Обложку для не-MP3 форматов пока пропускаем, чтобы не усложнять код, 
-            # Яндекс всё равно подтянет её через API при смене метаданных.
 
         output = BytesIO()
         audio.save(output)
         return output.getvalue(), ext, mime
 
     except Exception as e:
-        logging.warning(f"Не удалось обработать аудио: {e}")
-        # Если не вышло, возвращаем как есть, но это рискованно для 415 ошибки
-        return data, ".mp3", "audio/mpeg"
+        # Не возвращаем "как есть", если не вышло, чтобы не слать мусор в Яндекс
+        raise ValueError(f"Ошибка обработки аудио: {e}")
 
 
 # ---------- Загрузка UGC в Яндекс ----------
 def upload_ugc(token: str, playlist_kind: str, name: str, data: bytes, title: str, artist: str, mime: str) -> str:
-    """Загружает файл как UGC и возвращает ID загруженного трека."""
     client = Client(token).init()
     uid = str(client.me.account.uid)
 
@@ -393,7 +379,7 @@ def upload_mp3(token: str, playlist_kind, name: str, data: bytes) -> str:
     )
     r.raise_for_status()
     post_target = r.json()["post-target"]
-    mime = "audio/mpeg"
+    mime = mimetypes.guess_type(name)[0] or "audio/mpeg"
     r = requests.post(
         post_target,
         files={"file": (name, data, mime)},
@@ -639,9 +625,14 @@ def uncensor_job(token: str, src_kind, progress=None) -> str:
                 cover_data = download_cover(item["cover_uri"])
                 
                 # process_audio вернёт корректные данные, расширение и mime-тип
+                # или выбросит понятную ошибку, если файл не является аудио
                 processed_data, file_ext, file_mime = process_audio(
                     raw_data, item["title"], item["artist"], cover_data
                 )
+
+                # Доп. защита: Яндекс может тихо отклонить файлы > 50 МБ
+                if len(processed_data) > 50 * 1024 * 1024:
+                    raise ValueError(f"Файл слишком большой ({len(processed_data) // 1024 // 1024} МБ), Яндекс его отклонит")
 
                 safe_name = re.sub(r'[/:*?"<>|]', " ", f"{item['artist']} - {item['title']}").strip()
                 file_name = safe_name[:120] + file_ext
@@ -657,11 +648,13 @@ def uncensor_job(token: str, src_kind, progress=None) -> str:
                 save_ugc_cache(ugc_cache)
 
             except Exception as e:
-                logging.error(f"Ошибка загрузки UGC ({item['title']}): {e}")
+                # ТЕПЕРЬ МЫ ВИДИМ, КАКОЙ ИМЕННО ТРЕК НЕ ЗАГРУЗИЛСЯ И ПОЧЕМУ
+                logging.error(f"❌ Ошибка загрузки UGC для трека '{item['title']}': {e}")
                 failed += 1
                 continue
 
-            time.sleep(0.5)
+            # УВЕЛИЧЕНА ПАУЗА: 1.5 секунды вместо 0.5, чтобы Яндекс успевал обработать UGC
+            time.sleep(1.5)
 
         ugc_success = len(ugc_items) - failed
     else:
@@ -684,7 +677,7 @@ def uncensor_job(token: str, src_kind, progress=None) -> str:
     if reused:
         text += f" (использовано из кэша: {reused})"
     if failed:
-        text += f"\n⚠️ Не удалось загрузить: {failed}"
+        text += f"\n⚠️ Не удалось загрузить: {failed} (см. логи Render для деталей)"
     if skipped:
         text += f"\n⚠️ Пропущено (недоступны/нет альбома): {skipped}"
 
