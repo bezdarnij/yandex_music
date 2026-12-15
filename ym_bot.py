@@ -65,7 +65,7 @@ KIND_KEYBOARD = InlineKeyboardMarkup(
 CENSOR_MAP = {}
 
 def load_censor_map():
-    """Загружает маппинг и формирует прямые ссылки на скачивание файлов с GitHub."""
+    """Загружает маппинг цензурных треков в URL нецензурных версий из открытой базы GitHub."""
     global CENSOR_MAP
     try:
         url = "https://raw.githubusercontent.com/Hazzz895/FckCensorData/main/list_v2.json"
@@ -79,27 +79,21 @@ def load_censor_map():
                 url_template = storage.get("urlTemplate", "https://raw.githubusercontent.com/Hazzz895/FckCensorData/main/tracks/%%")
                 tracks = storage.get("tracks", {})
                 
-                for censored_id, value in tracks.items():
-                    uncensored_id = None
+                for censored_id, uncensored_id in tracks.items():
+                    # uncensored_id может быть числом (int) или строкой (str)
+                    uncensored_id_str = str(uncensored_id).strip()
+                    if not uncensored_id_str:
+                        continue
                     
-                    if isinstance(value, int):
-                        # Если в базе просто число (ID), подставляем его в шаблон
-                        uncensored_id = str(value)
-                    elif isinstance(value, str):
-                        if value.startswith("http"):
-                            # Если это уже полная ссылка
-                            new_map[str(censored_id)] = value
-                            continue
-                        else:
-                            # Если это строка с ID
-                            uncensored_id = value
+                    # Формируем прямую ссылку на файл
+                    final_url = url_template.replace("%%", uncensored_id_str)
+                    if not final_url.startswith("http"):
+                        final_url = "https://" + final_url
                     
-                    if uncensored_id:
-                        # Формируем прямую ссылку на файл без расширения
-                        new_map[str(censored_id)] = url_template.replace("%%", uncensored_id)
-                        
+                    new_map[str(censored_id)] = final_url
+                    
         CENSOR_MAP = new_map
-        logging.info(f"✅ Загружено {len(CENSOR_MAP)} замен треков из базы.")
+        logging.info(f"✅ Загружено {len(CENSOR_MAP)} замен треков из базы FckCensorData.")
     except Exception as e:
         logging.error(f"⚠️ Не удалось загрузить базу замен треков: {e}")
         CENSOR_MAP = {}
