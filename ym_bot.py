@@ -11,7 +11,6 @@ import mimetypes
 import os
 import re
 import time
-import urllib.parse
 import urllib.request
 import requests
 from io import BytesIO
@@ -82,53 +81,50 @@ CENSOR_MAP = {}
 
 
 def load_censor_map():
+    """
+    Загружает базу замен из Hazzz895/FckCensorData и формирует прямые ссылки 
+    на скачивание MP3 из папки /tracks. Игнорирует файлы .lrc и .txt (тексты песен).
+    """
     global CENSOR_MAP
     try:
-        url = "https://raw.githubusercontent.com/fcensor-data/FkCensorData/main/list_v2.json"
+        url = "https://raw.githubusercontent.com/Hazzz895/FckCensorData/main/list_v2.json"
         with urllib.request.urlopen(url, timeout=15) as response:
-            data = json.loads(response.read().decode("utf-8"))
-
+            data = json.loads(response.read().decode('utf-8'))
+        
         new_map = {}
         for source in data.get("sources", []):
             for storage in source.get("tracksStorages", []):
-                url_template = storage.get("urlTemplate", "")
-
-                for track_id, value in storage.get("tracks", {}).items():
-                    if isinstance(value, dict):
-                        raw_url = value.get("url", "")
-                        if raw_url and not raw_url.startswith("http"):
-                            raw_url = url_template.replace("%%", str(raw_url)) if url_template else ""
-                        duration_ms = value.get("durationMs")
-                    else:
+                # Если в базе задан свой шаблон, используем его. 
+                # Иначе используем стандартный путь к папке tracks репозитория Hazzz895
+                url_template = storage.get("urlTemplate", "https://raw.githubusercontent.com/Hazzz895/FckCensorData/main/tracks/%%")
+                
+                for censored_id, value in storage.get("tracks", {}).items():
+                    if isinstance(value, int):
+                        # value - это ID нецензурной версии трека
+                        uncensored_id = str(value)
+                        raw_url = url_template.replace("%%", uncensored_id)
+                    elif isinstance(value, str):
                         raw_url = value
-                        if raw_url and not raw_url.startswith("http"):
-                            raw_url = url_template.replace("%%", str(raw_url)) if url_template else ""
-                        duration_ms = None
-
-                    if raw_url and raw_url.startswith("http"):
-                        new_map[str(track_id)] = {
-                            "url": raw_url if raw_url.startswith("https") else "https://" + raw_url,
-                            "durationMs": duration_ms,
-                        }
-
-                if url_template:
-                    for item in storage.get("trackIds", []):
-                        if isinstance(item, dict):
-                            track_id = str(item.get("id", ""))
-                            duration_ms = item.get("durationMs")
-                        else:
-                            track_id = str(item)
-                            duration_ms = None
-
-                        if track_id and track_id not in new_map:
-                            url = url_template.replace("%%", track_id)
-                            new_map[track_id] = {
-                                "url": url if url.startswith("https") else "https://" + url,
-                                "durationMs": duration_ms,
-                            }
+                    elif isinstance(value, dict):
+                        raw_url = value.get("url", "")
+                    else:
+                        continue
+                    
+                    if raw_url and not raw_url.startswith("http"):
+                        raw_url = "https://" + raw_url
+                    
+                    # КРИТИЧЕСКИ ВАЖНО: Игнорируем ссылки на тексты песен (.lrc, .txt), 
+                    # так как попытка загрузить их как MP3 вызывает ошибку 415 в Яндексе.
+                    if raw_url.lower().endswith(('.lrc', '.txt')):
+                        continue
+                        
+                    new_map[str(censored_id)] = {
+                        "url": raw_url,
+                        "uncensored_id": str(value) if isinstance(value, (int, str)) else None
+                    }
 
         CENSOR_MAP = new_map
-        logging.info(f"✅ Загружено {len(CENSOR_MAP)} замен треков из базы FckCensorData.")
+        logging.info(f"✅ Загружено {len(CENSOR_MAP)} замен треков из базы Hazzz895/FckCensorData.")
     except Exception as e:
         logging.error(f"⚠️ Не удалось загрузить базу замен треков: {e}")
         CENSOR_MAP = {}
@@ -186,7 +182,6 @@ def process_audio(data: bytes, title: str, artist: str, cover_data: bytes = None
     if len(data) < 10000:
         raise ValueError(f"Скачанный файл слишком мал ({len(data)} байт)")
     
-    # 1. Проверка на HTML-страницы ошибки (даже если они как-то прошли мимо первой проверки)
     try:
         text_header = data[:1000].decode('utf-8', errors='ignore').lower()
         if '<html' in text_header or '<!doctype' in text_header or '404' in text_header or 'not found' in text_header or 'access denied' in text_header:
@@ -201,11 +196,9 @@ def process_audio(data: bytes, title: str, artist: str, cover_data: bytes = None
 
         duration = getattr(audio.info, 'length', 0)
         
-        # 2. Проверка на адекватность размера файла относительно длительности
-        # Минимальный разумный битрейт ~16 кбит/с = 2 КБ/с. 
-        # Если файл меньше, чем duration * 1500 байт, это почти наверняка не аудио или повреждено.
+        # Проверка на адекватность размера файла относительно длительности
         if duration > 0:
-            min_expected_size = int(duration * 1500)
+            min_expected_size = int(duration * 1500) # Минимум ~12 кбит/с
             if len(data) < min_expected_size:
                 raise ValueError(f"Файл слишком мал для своей длительности ({len(data)} байт на {duration:.1f} сек). Вероятно, это заглушка или повреждённый файл.")
 
@@ -222,7 +215,7 @@ def process_audio(data: bytes, title: str, artist: str, cover_data: bytes = None
             magic_mime, magic_ext = "audio/ogg", ".ogg"
         elif data.startswith(b'fLaC'):
             magic_mime, magic_ext = "audio/flac", ".flac"
-        elif data[4:8] in (b'ftyp', b'moov') or data.startswith(b'\x00\x00\x00\x18ftyp'):
+        elif len(data) >= 8 and data[4:8] in (b'ftyp', b'moov'):
             magic_mime, magic_ext = "audio/mp4", ".m4a"
 
         if magic_mime:
@@ -238,7 +231,7 @@ def process_audio(data: bytes, title: str, artist: str, cover_data: bytes = None
         elif "wav" in type_str:
             ext, mime = ".wav", "audio/wav"
         else:
-            url_path = urllib.parse.urlparse(url).path.lower()
+            url_path = url.split('?')[0].lower()
             if url_path.endswith(".flac"):
                 ext, mime = ".flac", "audio/flac"
             elif url_path.endswith(".m4a") or url_path.endswith(".mp4"):
