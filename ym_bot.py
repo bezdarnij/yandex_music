@@ -61,7 +61,7 @@ KIND_KEYBOARD = InlineKeyboardMarkup(
     ]
 )
 
-# ---------- 1. ЗАГРУЗКА БАЗЫ ЗАМЕН ----------
+# ---------- 1. ЗАГРУЗКА БАЗЫ ЗАМЕН (ИСПРАВЛЕНО) ----------
 CENSOR_MAP = {}
 
 def load_censor_map():
@@ -104,7 +104,6 @@ def upload_raw_file(token: str, playlist_kind: str, filename: str, data: bytes) 
     client = Client(token).init()
     uid = str(client.me.account.uid)
     
-    # Шаг 1: Получаем URL для загрузки
     r = requests.post(
         "https://api.music.yandex.ru/loader/upload-url",
         params={"uid": uid, "playlist-id": f"{uid}:{playlist_kind}", "path": filename},
@@ -120,9 +119,6 @@ def upload_raw_file(token: str, playlist_kind: str, filename: str, data: bytes) 
     if not post_target or not ugc_track_id:
         raise RuntimeError("Яндекс не дал адрес для загрузки")
         
-    # Шаг 2: Отправляем сырые байты. 
-    # Мы указываем mime="audio/mpeg" и расширение .mp3 в имени файла ТОЛЬКО для того, 
-    # чтобы HTTP-клиент и API Яндекса корректно обработали запрос. Само содержимое `data` не меняется.
     r = requests.post(
         post_target,
         files={"file": (filename, data, "audio/mpeg")},
@@ -198,7 +194,6 @@ def refresh(client: Client, playlist):
     return res[0] if isinstance(res, list) else res
 
 def add_tracks(client: Client, playlist, items, progress=None):
-    """items: список (track_id, album_id). Для UGC треков album_id = None."""
     existing = {str(t.id) for t in (playlist.fetch_tracks() or [])}
     added = skipped = 0
     uid = str(client.me.account.uid)
@@ -210,11 +205,8 @@ def add_tracks(client: Client, playlist, items, progress=None):
         playlist = refresh(client, playlist)
         
         if album_id:
-            # Обычный трек из каталога Яндекса
             playlist.insert_track(track_id, album_id, at=playlist.track_count)
         else:
-            # UGC трек (загруженный нами). API insert_track иногда сбоит для них, 
-            # поэтому используем прямой запрос change-relative, как в оригинальном inject.js
             diff = [{"op": "insert", "at": playlist.track_count, "tracks": [{"id": str(track_id)}]}]
             try:
                 requests.post(
@@ -255,9 +247,8 @@ def upload_mp3(token: str, playlist_kind, name: str, data: bytes) -> str:
         raise RuntimeError(f"Яндекс не принял файл (код {r.status_code})")
     return "ok"
 
-# ---------- 4. ОСНОВНАЯ ЛОГИКА ЗАДАНИЙ ----------
+# ---------- 4. ОСНОВНАЯ ЛОГИКА ЗАДАНИЙ (ИСПРАВЛЕНО) ----------
 def uncensor_job(token: str, src_kind, progress=None) -> str:
-    """Максимально упрощенная замена: скачал сырые байты -> загрузил -> добавил."""
     client = Client(token).init()
     src = get_playlist(client, src_kind)
     shorts = src.fetch_tracks() or []
@@ -265,7 +256,7 @@ def uncensor_job(token: str, src_kind, progress=None) -> str:
     if not shorts:
         return "В исходном плейлисте нет треков."
         
-    items = [] # Список для добавления: (track_id, album_id)
+    items = []
     replaced = 0
     unchanged = 0
     skipped = 0
@@ -298,8 +289,7 @@ def uncensor_job(token: str, src_kind, progress=None) -> str:
                 r.raise_for_status()
                 raw_data = r.content
                 
-                # 3. Загружаем в Яндекс как UGC.
-                # Даем фейковое имя .mp3, чтобы HTTP-запрос прошел, но data остается нетронутой.
+                # 3. Загружаем в Яндекс как UGC
                 fake_filename = f"{track_id_str}_uncensored.mp3"
                 new_track_id = upload_raw_file(token, dst.kind, fake_filename, raw_data)
                 
@@ -309,7 +299,6 @@ def uncensor_job(token: str, src_kind, progress=None) -> str:
                 
             except Exception as e:
                 logging.error(f"❌ Ошибка загрузки {track_id_str}: {e}")
-                # Если загрузка не удалась, добавляем оригинальный трек, чтобы не терять его
                 if album_id:
                     items.append((track_id, album_id))
                 else:
@@ -325,7 +314,7 @@ def uncensor_job(token: str, src_kind, progress=None) -> str:
         if progress and i % 10 == 0:
             progress(f"Обработано {i}/{len(shorts)}")
             
-        time.sleep(0.5) # Пауза, чтобы Яндекс не заблокировал за спам запросами
+        time.sleep(0.5)
         
     if not items:
         return "Не удалось добавить ни одного трека."
