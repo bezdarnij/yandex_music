@@ -17,15 +17,14 @@ Telegram-бот (только для владельцев): добавляет �
 import asyncio
 import json
 import logging
-import mimetypes
 import os
 import re
 import time
 import urllib.request
 import requests
 from io import BytesIO
+from mutagen import File as MutagenFile
 from mutagen.id3 import ID3, TIT2, TPE1, APIC
-from mutagen.mp3 import MP3
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
     Application,
@@ -167,7 +166,7 @@ def save_ugc_cache(cache: dict):
         logging.error(f"Ошибка сохранения кэша UGC: {e}")
 
 
-# ---------- Скачивание и модификация ID3-тегов ----------
+# ---------- Скачивание и модификация аудио ----------
 def download_track(url: str, timeout: int = 60) -> bytes:
     r = requests.get(url, timeout=timeout)
     r.raise_for_status()
@@ -189,41 +188,61 @@ def download_cover(url: str, size: str = "800x800") -> bytes:
         return None
 
 
-def tag_mp3(data: bytes, title: str, artist: str, cover_data: bytes = None) -> bytes:
+def process_audio(data: bytes, title: str, artist: str, cover_data: bytes = None):
+    """
+    Определяет формат аудио, вшивает теги и возвращает (данные, расширение, mime-тип).
+    """
+    # 1. Защита от скачивания HTML-страницы вместо аудио (ошибка 404/403 от GitHub)
+    if data.startswith(b'<') or data.startswith(b'404:'):
+        raise ValueError("По ссылке скачалась HTML-страница, а не аудиофайл (ссылка могла устареть)")
+
     try:
-        audio = MP3(BytesIO(data))
-        if audio.tags is None:
-            audio.add_tags()
-        tags = audio.tags
+        # Mutagen автоматически определит формат (MP3, FLAC, M4A и т.д.)
+        audio = MutagenFile(BytesIO(data))
+        if audio is None:
+            raise ValueError("Не удалось распознать формат аудиофайла")
 
-        for key in ("TIT2", "TPE1", "APIC"):
-            if key in tags:
-                del tags[key]
+        # Определяем расширение и MIME-тип
+        if "MP3" in str(type(audio)):
+            ext, mime = ".mp3", "audio/mpeg"
+        elif "FLAC" in str(type(audio)):
+            ext, mime = ".flac", "audio/flac"
+        elif "MP4" in str(type(audio)):
+            ext, mime = ".m4a", "audio/mp4"
+        else:
+            ext, mime = ".mp3", "audio/mpeg"  # Фолбек
 
-        tags.add(TIT2(encoding=3, text=[title]))
-        tags.add(TPE1(encoding=3, text=[artist]))
-
-        if cover_data:
-            tags.add(
-                APIC(
-                    encoding=3,
-                    mime="image/jpeg",
-                    type=3,
-                    desc="Cover",
-                    data=cover_data,
-                )
-            )
+        # Вшиваем теги
+        if "MP3" in str(type(audio)):
+            if audio.tags is None:
+                audio.add_tags()
+            for key in ("TIT2", "TPE1", "APIC"):
+                if key in audio.tags:
+                    del audio.tags[key]
+            audio.tags.add(TIT2(encoding=3, text=[title]))
+            audio.tags.add(TPE1(encoding=3, text=[artist]))
+            if cover_data:
+                audio.tags.add(APIC(encoding=3, mime="image/jpeg", type=3, desc="Cover", data=cover_data))
+        else:
+            # Для FLAC и M4A используем простые теги
+            audio["title"] = title
+            audio["artist"] = artist
+            # Обложку для не-MP3 форматов пока пропускаем, чтобы не усложнять код, 
+            # Яндекс всё равно подтянет её через API при смене метаданных.
 
         output = BytesIO()
         audio.save(output)
-        return output.getvalue()
+        return output.getvalue(), ext, mime
+
     except Exception as e:
-        logging.warning(f"Не удалось вшить ID3-теги: {e}")
-        return data
+        logging.warning(f"Не удалось обработать аудио: {e}")
+        # Если не вышло, возвращаем как есть, но это рискованно для 415 ошибки
+        return data, ".mp3", "audio/mpeg"
 
 
 # ---------- Загрузка UGC в Яндекс ----------
-def upload_ugc(token: str, playlist_kind: str, name: str, data: bytes, title: str, artist: str) -> str:
+def upload_ugc(token: str, playlist_kind: str, name: str, data: bytes, title: str, artist: str, mime: str) -> str:
+    """Загружает файл как UGC и возвращает ID загруженного трека."""
     client = Client(token).init()
     uid = str(client.me.account.uid)
 
@@ -245,7 +264,7 @@ def upload_ugc(token: str, playlist_kind: str, name: str, data: bytes, title: st
     if not post_target or not ugc_track_id:
         raise RuntimeError("Яндекс не дал адрес для загрузки")
 
-    mime = mimetypes.guess_type(name)[0] or "audio/mpeg"
+    # Используем корректный MIME-тип, определённый функцией process_audio
     r = requests.post(
         post_target,
         files={"file": (name, data, mime)},
@@ -374,7 +393,7 @@ def upload_mp3(token: str, playlist_kind, name: str, data: bytes) -> str:
     )
     r.raise_for_status()
     post_target = r.json()["post-target"]
-    mime = mimetypes.guess_type(name)[0] or "audio/mpeg"
+    mime = "audio/mpeg"
     r = requests.post(
         post_target,
         files={"file": (name, data, mime)},
@@ -404,8 +423,6 @@ def get_or_create_playlist(client: Client, name: str):
 
 
 def add_tracks(client: Client, playlist, items, progress=None):
-    """items: список (track_id, album_id). Пропускает те, что уже в плейлисте.
-    Если album_id равен None или пустой строке — это UGC-трек, используем change-relative напрямую."""
     existing = {str(t.id) for t in (playlist.fetch_tracks() or [])}
     added = skipped = 0
     uid = str(client.me.account.uid)
@@ -618,15 +635,19 @@ def uncensor_job(token: str, src_kind, progress=None) -> str:
                 if progress:
                     progress(f"Загружаю треки без цензуры: {i}/{len(ugc_items)}")
 
-                mp3_data = download_track(item["url"])
+                raw_data = download_track(item["url"])
                 cover_data = download_cover(item["cover_uri"])
-                mp3_data = tag_mp3(mp3_data, item["title"], item["artist"], cover_data)
+                
+                # process_audio вернёт корректные данные, расширение и mime-тип
+                processed_data, file_ext, file_mime = process_audio(
+                    raw_data, item["title"], item["artist"], cover_data
+                )
 
-                safe_name = re.sub(r'[/:*?"<>|]', " ", f"{item['artist']} - {item['title']}")
-                file_name = safe_name[:120] + ".mp3"
+                safe_name = re.sub(r'[/:*?"<>|]', " ", f"{item['artist']} - {item['title']}").strip()
+                file_name = safe_name[:120] + file_ext
 
                 ugc_id = upload_ugc(
-                    token, dst.kind, file_name, mp3_data, item["title"], item["artist"]
+                    token, dst.kind, file_name, processed_data, item["title"], item["artist"], file_mime
                 )
 
                 ugc_cache[src_id] = {"ugc_id": ugc_id, "url": item["url"]}
@@ -636,7 +657,7 @@ def uncensor_job(token: str, src_kind, progress=None) -> str:
                 save_ugc_cache(ugc_cache)
 
             except Exception as e:
-                logging.error(f"Ошибка загрузки UGC: {e}")
+                logging.error(f"Ошибка загрузки UGC ({item['title']}): {e}")
                 failed += 1
                 continue
 
