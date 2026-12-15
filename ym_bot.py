@@ -181,18 +181,36 @@ def download_cover(url: str, size: str = "800x800") -> bytes:
 def process_audio(data: bytes, title: str, artist: str, cover_data: bytes = None, url: str = ""):
     """
     Определяет формат аудио, вшивает теги и возвращает (данные, расширение, mime-тип, длительность).
+    Содержит строгие проверки на целостность и адекватность файла.
     """
     if len(data) < 10000:
         raise ValueError(f"Скачанный файл слишком мал ({len(data)} байт)")
     
-    header = data[:500].lower()
-    if header.startswith(b'<') or b'html' in header or b'404' in header or b'not found' in header or b'access denied' in header:
-        raise ValueError("Скачанный файл похож на HTML-страницу ошибки, а не на аудио")
+    # 1. Проверка на HTML-страницы ошибки (даже если они как-то прошли мимо первой проверки)
+    try:
+        text_header = data[:1000].decode('utf-8', errors='ignore').lower()
+        if '<html' in text_header or '<!doctype' in text_header or '404' in text_header or 'not found' in text_header or 'access denied' in text_header:
+            raise ValueError("Скачанный файл содержит признаки HTML-страницы ошибки, а не аудио")
+    except Exception:
+        pass
 
     try:
         audio = MutagenFile(BytesIO(data))
         if audio is None:
             raise ValueError("Mutagen не смог распознать формат аудиофайла")
+
+        duration = getattr(audio.info, 'length', 0)
+        
+        # 2. Проверка на адекватность размера файла относительно длительности
+        # Минимальный разумный битрейт ~16 кбит/с = 2 КБ/с. 
+        # Если файл меньше, чем duration * 1500 байт, это почти наверняка не аудио или повреждено.
+        if duration > 0:
+            min_expected_size = int(duration * 1500)
+            if len(data) < min_expected_size:
+                raise ValueError(f"Файл слишком мал для своей длительности ({len(data)} байт на {duration:.1f} сек). Вероятно, это заглушка или повреждённый файл.")
+
+        if duration < 10:
+            raise ValueError(f"Файл слишком короткий ({duration:.1f} сек). Яндекс отклоняет файлы короче 10 секунд.")
 
         type_str = str(type(audio)).lower()
         
@@ -229,11 +247,6 @@ def process_audio(data: bytes, title: str, artist: str, cover_data: bytes = None
                 ext, mime = ".ogg", "audio/ogg"
             else:
                 ext, mime = ".mp3", "audio/mpeg"
-
-        # Проверка длительности: Яндекс отклоняет файлы короче ~10 секунд
-        duration = getattr(audio.info, 'length', 0)
-        if duration < 10:
-            raise ValueError(f"Файл слишком короткий ({duration:.1f} сек). Яндекс отклоняет файлы короче 10 секунд.")
 
         # Вшиваем теги
         if "mp3" in type_str or magic_mime == "audio/mpeg":
