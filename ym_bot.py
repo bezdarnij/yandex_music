@@ -61,7 +61,7 @@ KIND_KEYBOARD = InlineKeyboardMarkup(
     ]
 )
 
-# ---------- 1. ЗАГРУЗКА БАЗЫ ЗАМЕН (ИСПРАВЛЕНО) ----------
+# ---------- 1. ЗАГРУЗКА БАЗЫ ЗАМЕН (ИСПРАВЛЕНО: теперь читает trackIds) ----------
 CENSOR_MAP = {}
 
 def load_censor_map():
@@ -75,23 +75,32 @@ def load_censor_map():
         new_map = {}
         for source in data.get("sources", []):
             for storage in source.get("tracksStorages", []):
-                # Шаблон ссылки, например: https://raw.githubusercontent.com/Hazzz895/FckCensorData/main/tracks/%%
-                url_template = storage.get("urlTemplate", "https://raw.githubusercontent.com/Hazzz895/FckCensorData/main/tracks/%%")
-                tracks = storage.get("tracks", {})
+                url_template = storage.get("urlTemplate", "")
+                if not url_template:
+                    continue
                 
+                # 1. Обрабатываем явные замены в словаре tracks (их мало, но они есть)
+                tracks = storage.get("tracks", {})
                 for censored_id, uncensored_id in tracks.items():
-                    # uncensored_id может быть числом (int) или строкой (str)
-                    uncensored_id_str = str(uncensored_id).strip()
-                    if not uncensored_id_str:
-                        continue
+                    if isinstance(uncensored_id, (int, str)):
+                        final_url = url_template.replace("%%", str(uncensored_id))
+                        if not final_url.startswith("http"):
+                            final_url = "https://" + final_url
+                        new_map[str(censored_id)] = final_url
+                
+                # 2. Обрабатываем список trackIds (здесь лежит 99% всех замен!)
+                for item in storage.get("trackIds", []):
+                    if isinstance(item, dict):
+                        censored_id = str(item.get("id", ""))
+                    else:
+                        censored_id = str(item)
                     
-                    # Формируем прямую ссылку на файл
-                    final_url = url_template.replace("%%", uncensored_id_str)
-                    if not final_url.startswith("http"):
-                        final_url = "https://" + final_url
-                    
-                    new_map[str(censored_id)] = final_url
-                    
+                    if censored_id and censored_id not in new_map:
+                        final_url = url_template.replace("%%", censored_id)
+                        if not final_url.startswith("http"):
+                            final_url = "https://" + final_url
+                        new_map[censored_id] = final_url
+                        
         CENSOR_MAP = new_map
         logging.info(f"✅ Загружено {len(CENSOR_MAP)} замен треков из базы FckCensorData.")
     except Exception as e:
@@ -247,7 +256,7 @@ def upload_mp3(token: str, playlist_kind, name: str, data: bytes) -> str:
         raise RuntimeError(f"Яндекс не принял файл (код {r.status_code})")
     return "ok"
 
-# ---------- 4. ОСНОВНАЯ ЛОГИКА ЗАДАНИЙ (ИСПРАВЛЕНО) ----------
+# ---------- 4. ОСНОВНАЯ ЛОГИКА ЗАДАНИЙ ----------
 def uncensor_job(token: str, src_kind, progress=None) -> str:
     client = Client(token).init()
     src = get_playlist(client, src_kind)
@@ -276,7 +285,6 @@ def uncensor_job(token: str, src_kind, progress=None) -> str:
             
         track_id_str = str(track_id)
         
-        # 1. Проверяем, есть ли трек в базе замен
         if track_id_str in CENSOR_MAP:
             github_url = CENSOR_MAP[track_id_str]
             
@@ -284,16 +292,13 @@ def uncensor_job(token: str, src_kind, progress=None) -> str:
                 if progress:
                     progress(f"Скачиваю и загружаю замену {i}/{len(shorts)}")
                 
-                # 2. Скачиваем сырые байты с GitHub
                 r = requests.get(github_url, timeout=60)
                 r.raise_for_status()
                 raw_data = r.content
                 
-                # 3. Загружаем в Яндекс как UGC
                 fake_filename = f"{track_id_str}_uncensored.mp3"
                 new_track_id = upload_raw_file(token, dst.kind, fake_filename, raw_data)
                 
-                # 4. Добавляем НОВЫЙ UGC трек в плейлист (album_id = None)
                 items.append((new_track_id, None))
                 replaced += 1
                 
@@ -304,7 +309,6 @@ def uncensor_job(token: str, src_kind, progress=None) -> str:
                 else:
                     skipped += 1
         else:
-            # 5. Трека нет в базе — добавляем оригинальный как есть
             if album_id:
                 items.append((track_id, album_id))
                 unchanged += 1
