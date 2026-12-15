@@ -180,13 +180,11 @@ def download_cover(url: str, size: str = "800x800") -> bytes:
 
 def process_audio(data: bytes, title: str, artist: str, cover_data: bytes = None, url: str = ""):
     """
-    Определяет формат аудио, вшивает теги и возвращает (данные, расширение, mime-тип).
+    Определяет формат аудио, вшивает теги и возвращает (данные, расширение, mime-тип, длительность).
     """
-    # 1. Защита от HTML-страниц и пустых файлов
     if len(data) < 10000:
-        raise ValueError(f"Скачанный файл слишком мал ({len(data)} байт), возможно, это не аудио")
+        raise ValueError(f"Скачанный файл слишком мал ({len(data)} байт)")
     
-    # Проверяем первые 500 байт на признаки HTML или текста ошибки
     header = data[:500].lower()
     if header.startswith(b'<') or b'html' in header or b'404' in header or b'not found' in header or b'access denied' in header:
         raise ValueError("Скачанный файл похож на HTML-страницу ошибки, а не на аудио")
@@ -198,8 +196,20 @@ def process_audio(data: bytes, title: str, artist: str, cover_data: bytes = None
 
         type_str = str(type(audio)).lower()
         
-        # Определяем расширение и MIME-тип на основе типа файла mutagen
-        if "mp3" in type_str:
+        # Проверка магических байтов для 100% точного определения формата
+        magic_mime, magic_ext = None, None
+        if data.startswith(b'ID3') or data.startswith(b'\xff\xfb') or data.startswith(b'\xff\xfa') or data.startswith(b'\xff\xf3') or data.startswith(b'\xff\xf2'):
+            magic_mime, magic_ext = "audio/mpeg", ".mp3"
+        elif data.startswith(b'OggS'):
+            magic_mime, magic_ext = "audio/ogg", ".ogg"
+        elif data.startswith(b'fLaC'):
+            magic_mime, magic_ext = "audio/flac", ".flac"
+        elif data[4:8] in (b'ftyp', b'moov') or data.startswith(b'\x00\x00\x00\x18ftyp'):
+            magic_mime, magic_ext = "audio/mp4", ".m4a"
+
+        if magic_mime:
+            ext, mime = magic_ext, magic_mime
+        elif "mp3" in type_str:
             ext, mime = ".mp3", "audio/mpeg"
         elif "flac" in type_str:
             ext, mime = ".flac", "audio/flac"
@@ -210,7 +220,6 @@ def process_audio(data: bytes, title: str, artist: str, cover_data: bytes = None
         elif "wav" in type_str:
             ext, mime = ".wav", "audio/wav"
         else:
-            # Фолбек: пробуем угадать по расширению в URL
             url_path = urllib.parse.urlparse(url).path.lower()
             if url_path.endswith(".flac"):
                 ext, mime = ".flac", "audio/flac"
@@ -221,8 +230,13 @@ def process_audio(data: bytes, title: str, artist: str, cover_data: bytes = None
             else:
                 ext, mime = ".mp3", "audio/mpeg"
 
+        # Проверка длительности: Яндекс отклоняет файлы короче ~10 секунд
+        duration = getattr(audio.info, 'length', 0)
+        if duration < 10:
+            raise ValueError(f"Файл слишком короткий ({duration:.1f} сек). Яндекс отклоняет файлы короче 10 секунд.")
+
         # Вшиваем теги
-        if "mp3" in type_str:
+        if "mp3" in type_str or magic_mime == "audio/mpeg":
             if audio.tags is None:
                 audio.add_tags()
             for key in ("TIT2", "TPE1", "APIC"):
@@ -233,13 +247,12 @@ def process_audio(data: bytes, title: str, artist: str, cover_data: bytes = None
             if cover_data:
                 audio.tags.add(APIC(encoding=3, mime="image/jpeg", type=3, desc="Cover", data=cover_data))
         else:
-            # Для FLAC, MP4, OGG используем стандартные теги mutagen
             audio["title"] = title
             audio["artist"] = artist
 
         output = BytesIO()
         audio.save(output)
-        return output.getvalue(), ext, mime
+        return output.getvalue(), ext, mime, duration
 
     except Exception as e:
         raise ValueError(f"Ошибка обработки аудио: {e}")
@@ -267,8 +280,6 @@ def upload_ugc(token: str, playlist_kind: str, name: str, data: bytes, title: st
 
     if not post_target or not ugc_track_id:
         raise RuntimeError("Яндекс не дал адрес для загрузки")
-
-    logging.info(f"Загрузка UGC: name='{name}', mime='{mime}', size={len(data)} bytes")
 
     r = requests.post(
         post_target,
@@ -644,16 +655,17 @@ def uncensor_job(token: str, src_kind, progress=None) -> str:
                 raw_data = download_track(item["url"])
                 cover_data = download_cover(item["cover_uri"])
                 
-                # Передаем URL, чтобы функция могла использовать его для определения формата
-                processed_data, file_ext, file_mime = process_audio(
+                processed_data, file_ext, file_mime, duration = process_audio(
                     raw_data, item["title"], item["artist"], cover_data, item["url"]
                 )
-
-                if len(processed_data) > 50 * 1024 * 1024:
-                    raise ValueError(f"Файл слишком большой ({len(processed_data) // 1024 // 1024} МБ), Яндекс его отклонит")
-
+                
                 safe_name = re.sub(r'[/:*?"<>|]', " ", f"{item['artist']} - {item['title']}").strip()
                 file_name = safe_name[:120] + file_ext
+                
+                logging.info(f"Подготовка UGC: '{file_name}', mime='{file_mime}', size={len(processed_data)} bytes, duration={duration:.1f}s")
+
+                if len(processed_data) > 50 * 1024 * 1024:
+                    raise ValueError(f"Файл слишком большой ({len(processed_data) // 1024 // 1024} МБ)")
 
                 ugc_id = upload_ugc(
                     token, dst.kind, file_name, processed_data, item["title"], item["artist"], file_mime
