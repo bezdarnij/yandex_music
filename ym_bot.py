@@ -117,7 +117,7 @@ def load_censor_map():
 
 # ========== 2. ЗАГРУЗКА ФАЙЛА КАК UGC С УСТАНОВКОЙ МЕТАДАННЫХ ==========
 def upload_raw_file(token: str, playlist_kind: str, filename: str, data: bytes, title: str, artist: str, mime: str = "audio/mpeg") -> str:
-    """Загружает файл в Яндекс как UGC с правильным MIME-типом."""
+    """Загружает файл в Яндекс как UGC с правильным MIME-типом и метаданными."""
     client = Client(token).init()
     uid = str(client.me.account.uid)
     
@@ -145,7 +145,8 @@ def upload_raw_file(token: str, playlist_kind: str, filename: str, data: bytes, 
     if not r.ok:
         raise RuntimeError(f"Яндекс не принял файл (код {r.status_code}): {r.text[:200]}")
     
-    # Ждём индексации файла Яндексом, иначе метаданные не применятся
+    # ВАЖНО: Ждем 1.5 секунды, чтобы Яндекс проиндексировал файл. 
+    # Без этого трек может временно отображаться как "недоступен".
     time.sleep(1.5)
     
     try:
@@ -226,10 +227,13 @@ def refresh(client: Client, playlist):
     return res[0] if isinstance(res, list) else res
 
 def set_playlist_tracks(client: Client, playlist, items, progress=None):
-    """Полностью заменяет треки в плейлисте пачками по 200, сохраняя порядок."""
+    """
+    Полностью заменяет треки в плейлисте пачками по 200, сохраняя исходный порядок.
+    items: список кортежей (track_id, album_id). Для UGC треков album_id должен быть None.
+    """
     uid = str(client.me.account.uid)
     
-    # 1. Очищаем плейлист от старых треков
+    # 1. Очищаем плейлист от старых треков, чтобы не было дубликатов
     current_tracks = playlist.fetch_tracks() or []
     if current_tracks:
         diff_delete = [{
@@ -252,7 +256,7 @@ def set_playlist_tracks(client: Client, playlist, items, progress=None):
     if not items:
         return 0, 0
 
-    # 2. Вставляем новые треки строго по порядку пачками по 200
+    # 2. Вставляем новые треки строго по порядку пачками по 200 штук
     added = 0
     batch_size = 200
     for i in range(0, len(items), batch_size):
@@ -274,7 +278,7 @@ def set_playlist_tracks(client: Client, playlist, items, progress=None):
         )
         if resp.ok:
             added += len(batch)
-            playlist = refresh(client, playlist)
+            playlist = refresh(client, playlist) # Обновляем ревизию для следующей итерации
         else:
             logging.error(f"Ошибка при вставке пачки треков: {resp.text[:100]}")
             
@@ -307,7 +311,7 @@ def upload_mp3(token: str, playlist_kind, name: str, data: bytes) -> str:
 
 # ========== 4. ОСНОВНАЯ ЛОГИКА: ПЛЕЙЛИСТ БЕЗ ЦЕНЗУРЫ ==========
 def uncensor_job(token: str, src_kind, progress=None) -> str:
-    """Последовательно обрабатывает треки, а затем добавляет их в плейлист пачками."""
+    """Последовательно обрабатывает треки, собирает их в список, а затем добавляет в плейлист одним махом."""
     client = Client(token).init()
     src = get_playlist(client, src_kind)
     shorts = src.fetch_tracks() or []
@@ -321,13 +325,13 @@ def uncensor_job(token: str, src_kind, progress=None) -> str:
     if str(dst.kind) == str(src.kind):
         return "Исходный и целевой плейлист совпадают. Переименуйте исходный плейлист."
     
+    # ВАЖНО: Мы только собираем треки в этот список, НЕ добавляем их в плейлист внутри цикла!
     items = []
     replaced = 0
     unchanged = 0
     skipped = 0
     failed = 0
     
-    # 1. Последовательно обрабатываем каждый трек и собираем их в список
     for i, short in enumerate(shorts, 1):
         track_id, album_id, available = short_info(short)
         
@@ -343,6 +347,7 @@ def uncensor_job(token: str, src_kind, progress=None) -> str:
         if track_id_str in CENSOR_MAP:
             github_url = CENSOR_MAP[track_id_str]
             
+            # Получаем метаданные оригинального трека для присвоения UGC-файيلу
             track = getattr(short, "track", None)
             if track is None and hasattr(short, "fetch_track"):
                 try:
@@ -354,15 +359,16 @@ def uncensor_job(token: str, src_kind, progress=None) -> str:
             orig_artist = ", ".join(a.name for a in (track.artists if track else []) if a.name) or "Неизвестный исполнитель"
             
             try:
+                # Скачиваем сырые байты
                 r = requests.get(github_url, timeout=60)
                 r.raise_for_status()
                 raw_data = r.content
                 
-                # === СТРОГАЯ ПРОВЕРКА АУДИОФАЙЛА ===
+                # Проверка на битые файлы / HTML-страницы
                 if len(raw_data) < 100000:
                     raise ValueError(f"Файл слишком маленький ({len(raw_data)} байт)")
                 
-                is_mp3 = raw_data.startswith(b'ID3') or raw_data.startswith(b'\xff\xfb') or raw_data.startswith(b'\xff\xfa') or raw_data.startswith(b'\xff\xf3') or raw_data.startswith(b'\xff\xf2')
+                is_mp3 = raw_data.startswith(b'ID3') or raw_data.startswith(b'\xff\xfb') or raw_data.startswith(b'\xff\xfa')
                 is_flac = raw_data.startswith(b'fLaC')
                 is_ogg = raw_data.startswith(b'OggS')
                 is_m4a = len(raw_data) >= 8 and raw_data[4:8] in (b'ftyp', b'moov')
@@ -380,33 +386,38 @@ def uncensor_job(token: str, src_kind, progress=None) -> str:
                     mime, ext = "audio/mp4", ".m4a"
                 
                 fake_filename = f"{track_id_str}_unc{ext}"
+                
+                # Загружаем в Яндекс
                 new_track_id = upload_raw_file(token, dst.kind, fake_filename, raw_data, orig_title, orig_artist, mime)
                 
-                time.sleep(1.5) # Ждём индексации
-                
-                # Добавляем в список для пакетной вставки (без album_id, так как это UGC)
+                # ВАЖНО: Добавляем в список для пакетной вставки. album_id=None, так как это UGC.
                 items.append((new_track_id, None))
                 replaced += 1
                 
             except Exception as e:
                 logging.error(f"❌ Ошибка загрузки {track_id_str} ({orig_title}): {e}")
+                failed += 1
+                # Если загрузка не удалась, добавляем оригинальный трек, чтобы не терять его
                 if album_id:
                     items.append((track_id, album_id))
                 else:
-                    failed += 1
+                    skipped += 1
         else:
+            # Трека нет в базе — добавляем оригинальный как есть
             if album_id:
                 items.append((track_id, album_id))
                 unchanged += 1
             else:
                 skipped += 1
         
-        time.sleep(0.3)  # Пауза между скачиваниями
+        # Небольшая пауза между обработкой любых треков, чтобы не спамить API
+        time.sleep(0.3)
     
     if not items:
         return "Не удалось добавить ни одного трека."
     
-    # 2. Полностью заменяем содержимое плейлиста пачками, сохраняя порядок
+    # ВАЖНО: Только теперь, когда список items полностью сформирован в правильном порядке,
+    # мы вызываем функцию, которая очистит плейлист и вставит все треки пачками.
     if progress:
         progress("Расставляю треки в правильном порядке...")
     
@@ -416,7 +427,7 @@ def uncensor_job(token: str, src_kind, progress=None) -> str:
     text += f"Добавлено треков: {added}"
     if dup: text += f", уже были: {dup}"
     text += f"\n✅ Загружено из GitHub и заменено: {replaced}"
-    text += f"\n➖ Оставлено как есть (нет в базе): {unchanged}"
+    text += f"\n➖ Оставлено как есть (нет в基地): {unchanged}"
     if skipped: text += f"\n⚠️ Пропущено (недоступны): {skipped}"
     if failed: text += f"\n❌ Не удалось загрузить: {failed}"
     
