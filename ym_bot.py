@@ -7,6 +7,7 @@ import logging
 import mimetypes
 import os
 import re
+import threading
 import time
 import urllib.request
 import requests
@@ -59,12 +60,16 @@ CENSOR_MAP = {}
 def load_censor_map():
     """Загружает базу замен. Формирует прямые URL для скачивания файлов с GitHub."""
     global CENSOR_MAP
-    try:
-        url = "https://raw.githubusercontent.com/Hazzz895/FckCensorData/main/list_v2.json"
+    new_map = {}
+    # первый список ссылается на репозитории FkCensorData_01 ... _23
+    for url in (
+        "https://raw.githubusercontent.com/fcensor-data/FkCensorData/main/list_v2.json",
+        "https://raw.githubusercontent.com/Hazzz895/FckCensorData/main/list_v2.json",
+    ):
+      try:
         with urllib.request.urlopen(url, timeout=15) as response:
             data = json.loads(response.read().decode('utf-8'))
         
-        new_map = {}
         for source in data.get("sources", []):
             for storage in source.get("tracksStorages", []):
                 url_template = storage.get("urlTemplate", "")
@@ -83,7 +88,7 @@ def load_censor_map():
                         if raw_url and not raw_url.startswith("http"):
                             raw_url = "https://" + raw_url
                         if not raw_url.lower().endswith(('.lrc', '.txt')):
-                            new_map[str(censored_id)] = raw_url
+                            new_map.setdefault(str(censored_id), raw_url)
                         continue
                     else:
                         continue
@@ -98,7 +103,7 @@ def load_censor_map():
                     if final_url.lower().endswith(('.lrc', '.txt')):
                         continue
                     
-                    new_map[str(censored_id)] = final_url
+                    new_map.setdefault(str(censored_id), final_url)
                 
                 # 2. ВАЖНО: Обрабатываем массив trackIds (здесь 99% всех замен!)
                 for item in storage.get("trackIds", []):
@@ -112,12 +117,10 @@ def load_censor_map():
                         if not final_url.startswith("http"):
                             final_url = "https://" + final_url
                         new_map[censored_id] = final_url
-                        
-        CENSOR_MAP = new_map
-        logging.info(f"✅ Загружено {len(CENSOR_MAP)} замен треков из базы FckCensorData.")
-    except Exception as e:
-        logging.error(f"⚠️ Не удалось загрузить базу замен треков: {e}")
-        CENSOR_MAP = {}
+      except Exception as e:
+        logging.error(f"⚠️ Не удалось загрузить список {url}: {e}")
+    CENSOR_MAP = new_map
+    logging.info(f"✅ Загружено {len(CENSOR_MAP)} замен треков.")
 
 # ========== 2. ЗАГРУЗКА ФАЙЛА КАК UGC С УСТАНОВКОЙ МЕТАДАННЫХ ==========
 def upload_raw_file(token: str, playlist_kind: str, filename: str, data: bytes, title: str, artist: str, mime: str = "audio/mpeg") -> str:
@@ -329,16 +332,36 @@ def download_audio(url: str):
         return data, ".m4a", "audio/mp4"
     raise ValueError("Это не аудиофайл")
 
-def wait_for_track(client: Client, playlist, track_id: str):
+def rollback(client: Client, playlist, baseline):
+    """Убирает только то, чего не было до первого запуска сборки."""
+    uid = str(client.me.account.uid)
+    playlist = refresh(client, playlist)
+    tracks = playlist.fetch_tracks() or []
+    for i in range(len(tracks) - 1, -1, -1):  # с конца, чтобы номера не съезжали
+        if str(tracks[i].id) in baseline:
+            continue
+        resp = requests.post(
+            f"https://api.music.yandex.ru/users/{uid}/playlists/{playlist.kind}/change-relative",
+            data={"diff": json.dumps([{"op": "delete", "from": i, "to": i + 1}]), "revision": playlist.revision},
+            headers={"Authorization": f"OAuth {client.token}"},
+            timeout=30,
+        )
+        if not resp.ok:
+            raise RuntimeError(f"Не удалось откатить плейлист (код {resp.status_code})")
+        playlist = refresh(client, playlist)
+    return playlist
+
+def wait_for_track(client: Client, playlist, track_id: str, stop):
     """Ждёт (до минуты), пока загруженный файл появится в плейлисте."""
     for _ in range(20):
-        time.sleep(3)
+        if stop.wait(3):
+            break
         playlist = refresh(client, playlist)
         if any(str(t.id) == track_id for t in (playlist.fetch_tracks() or [])):
             return playlist, True
     return playlist, False
 
-def uncensor_job(token: str, src_kind, progress=None) -> str:
+def uncensor_job(token: str, src_kind, state: dict, stop, progress=None) -> str:
     """Дописывает в копию только новые треки; заменённые берёт из FckCensorData."""
     client = Client(token).init()
     src = get_playlist(client, src_kind)
@@ -350,6 +373,14 @@ def uncensor_job(token: str, src_kind, progress=None) -> str:
     if str(dst.kind) == str(src.kind):
         return "Исходный и целевой плейлист совпадают. Переименуйте исходный плейлист."
     dst = refresh(client, dst)
+
+    state["incomplete"] = True
+    if "baseline" in state:  # повторная попытка
+        if progress:
+            progress("Откатываю прошлую попытку...")
+        dst = rollback(client, dst, state["baseline"])
+    else:
+        state["baseline"] = {str(t.id) for t in (dst.fetch_tracks() or [])}
 
     # что уже есть в копии: обычные треки по ID, загруженные файлы по названию и артисту
     have_ids, have_uploads = set(), set()
@@ -366,6 +397,8 @@ def uncensor_job(token: str, src_kind, progress=None) -> str:
     problems = []
 
     for i, short in enumerate(shorts, 1):
+        if stop.is_set():
+            break
         track_id, album_id, available = short_info(short)
         track_id = str(track_id)
         if progress and (i % 3 == 1 or track_id in CENSOR_MAP):
@@ -387,12 +420,14 @@ def uncensor_job(token: str, src_kind, progress=None) -> str:
                     already += 1
                     continue
                 data, ext, mime = download_audio(CENSOR_MAP[track_id])
+                if stop.is_set():
+                    break
                 # загрузчик сам добавляет файл в плейлист, второй раз не вставляем
                 new_id = upload_raw_file(token, dst.kind, f"{track_id}_unc{ext}", data, title, artist, mime)
-                dst, ready = wait_for_track(client, dst, new_id)
+                dst, ready = wait_for_track(client, dst, new_id, stop)
                 if ready:
                     replaced += 1
-                else:
+                elif not stop.is_set():
                     problems.append(f"{title}: Яндекс ещё обрабатывает файл")
                 continue
             except Exception as e:
@@ -411,7 +446,9 @@ def uncensor_job(token: str, src_kind, progress=None) -> str:
             problems.append(f"{track_id}: не добавился")
             dst = refresh(client, dst)
 
-    text = f"«{src.title}» → «{dst.title}»" + (" (создан)" if created else "") + "\n"
+    state["incomplete"] = bool(stop.is_set() or problems or skipped)
+    text = "⏹ Остановлено.\n" if stop.is_set() else ""
+    text += f"«{src.title}» → «{dst.title}»" + (" (создан)" if created else "") + "\n"
     text += f"✅ Заменено: {replaced}\n➖ Добавлено оригиналов: {original}"
     if already: text += f"\nУже были: {already}"
     if skipped: text += f"\n⚠️ Недоступны и без замены: {skipped}"
@@ -483,8 +520,8 @@ async def only_owner(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not user or user.id not in OWNER_IDS:
         raise ApplicationHandlerStop
 
-async def safe_edit(msg, text: str):
-    try: await msg.edit_text(text)
+async def safe_edit(msg, text: str, markup=None):
+    try: await msg.edit_text(text, reply_markup=markup)
     except Exception: pass
 
 def playlist_rows(playlists: dict, prefix: str, exclude=None):
@@ -566,18 +603,66 @@ async def do_copy(update: Update, context: ContextTypes.DEFAULT_TYPE, msg, dst_k
     await update.effective_chat.send_message("Что дальше?", reply_markup=KIND_KEYBOARD)
     return KIND
 
-async def do_uncensor(update: Update, context: ContextTypes.DEFAULT_TYPE, msg, src_kind):
-    ud = context.user_data
+JOBS = {}  # user_id -> состояние последней сборки
+
+STOP_KEYBOARD = InlineKeyboardMarkup([[InlineKeyboardButton("⏹ Остановить", callback_data="unc:stop")]])
+RETRY_KEYBOARD = InlineKeyboardMarkup([
+    [InlineKeyboardButton("🔁 Попробовать снова", callback_data="unc:retry")],
+    [BACK_BUTTON],
+])
+
+async def run_uncensor(update: Update, msg, job: dict):
     loop = asyncio.get_running_loop()
-    def progress(text: str): asyncio.run_coroutine_threadsafe(safe_edit(msg, text), loop)
+
+    async def edit(text, markup):
+        try:
+            await msg.edit_text(text[:4000], reply_markup=markup)
+        except Exception:
+            pass
+
+    def progress(text: str):
+        if job["stop"].is_set():
+            return
+        try:
+            asyncio.run_coroutine_threadsafe(edit(text, STOP_KEYBOARD), loop).result(10)
+        except Exception:
+            pass
+
     try:
-        result = await asyncio.to_thread(uncensor_job, ym_token(update.effective_user.id), src_kind, progress)
+        result = await asyncio.to_thread(
+            uncensor_job, ym_token(update.effective_user.id), job["src"], job["state"], job["stop"], progress)
+        retry = job["state"].get("incomplete", False)
     except Exception as e:
         logging.exception("uncensor failed")
-        result = f"Ошибка: {e}"
-    await safe_edit(msg, result)
-    await update.effective_chat.send_message("Что дальше?", reply_markup=KIND_KEYBOARD)
-    return KIND
+        result, retry = f"Ошибка: {e}", True
+    finally:
+        job["running"] = False
+    await edit(result, RETRY_KEYBOARD if retry else None)
+    if not retry:
+        await update.effective_chat.send_message("Что дальше?", reply_markup=KIND_KEYBOARD)
+
+async def start_uncensor(update: Update, context: ContextTypes.DEFAULT_TYPE, msg, src_kind, state):
+    user_id = update.effective_user.id
+    if JOBS.get(user_id, {}).get("running"):
+        await update.effective_chat.send_message("Сборка уже идёт. Останови её или дождись конца.")
+        return
+    job = JOBS[user_id] = {"src": src_kind, "state": state, "stop": threading.Event(), "running": True}
+    await safe_edit(msg, "Собираю плейлист без цензуры...", STOP_KEYBOARD)
+    # в фоне, иначе бот не увидит нажатие «Остановить»
+    context.application.create_task(run_uncensor(update, msg, job), update=update)
+
+async def uncensor_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    job = JOBS.get(update.effective_user.id)
+    if not job:
+        await query.answer("Бот перезапускался, начни заново: /start", show_alert=True)
+        return
+    if query.data == "unc:stop":
+        job["stop"].set()
+        await query.answer("Останавливаю...")
+        return
+    await query.answer()
+    await start_uncensor(update, context, query.message, job["src"], job["state"])
 
 async def got_playlist(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -591,9 +676,8 @@ async def got_playlist(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if "playlists" not in ud:
             await query.edit_message_text("Диалог сбросился.", reply_markup=BACK_KEYBOARD)
             return KIND
-        src_name = ud["playlists"].get(value, "плейлист")
-        await query.edit_message_text(f"Плейлист: {src_name}\nСоздаю копию без цензуры, это займёт пару минут...")
-        return await do_uncensor(update, context, query.message, value)
+        await start_uncensor(update, context, query.message, value, {})
+        return KIND
     if ud.get("kind") == "copy":
         if "src_kind" not in ud:
             await query.edit_message_text("Диалог сбросился.", reply_markup=BACK_KEYBOARD)
@@ -702,6 +786,7 @@ def main():
         },
         fallbacks=[CallbackQueryHandler(to_menu, pattern="^menu$"), CommandHandler("cancel", cancel), CommandHandler("start", start)],
     )
+    app.add_handler(CallbackQueryHandler(uncensor_button, pattern="^unc:(stop|retry)$"))
     app.add_handler(conv)
     app.add_handler(CallbackQueryHandler(stale))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, stale))
