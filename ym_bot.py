@@ -484,65 +484,58 @@ def run_job(token: str, kind: str, cand: dict, playlist_kind, new_name) -> str:
     return text
 
 # ========== 5. TELEGRAM ДИАЛОГ ==========
-    query = update.callback_query
-        await query.edit_message_text(f"Не получилось получить плейлисты: {e}", reply_markup=BACK_KEYBOARD)
-        items = [(cand["id"], cand["album_id"])]
-        logging.exception("playlists failed")
+async def only_owner(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    if not user or user.id not in OWNER_IDS:
+        raise ApplicationHandlerStop
 
-    if not items: return "В выбранном нет доступных треков."
+async def safe_edit(msg, text: str):
+    try: await msg.edit_text(text)
+    except Exception: pass
+
+def playlist_rows(playlists: dict, prefix: str, exclude=None):
+    return [
         [InlineKeyboardButton(title or "Без названия", callback_data=f"{prefix}:{pk}")]
-    context.user_data.clear()
+        for pk, title in list(playlists.items())[:MAX_PLAYLIST_BUTTONS + 1]
+        if pk != exclude
+    ][:MAX_PLAYLIST_BUTTONS]
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data.clear()
     await update.message.reply_text("Что делаем?", reply_markup=KIND_KEYBOARD)
-        created = True
     return KIND
 
 async def to_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    ][:MAX_PLAYLIST_BUTTONS]
-    ud["playlists"] = {str(k): t for k, t in playlists}
-        full = client.albums_with_tracks(cand["id"])
-    if not user or user.id not in OWNER_IDS:
-        if pk != exclude
-    
-        
-    try: await msg.edit_text(text)
     query = update.callback_query
-        playlist = client.users_playlists_create(new_name, visibility="private")
-    if skipped: text += f", уже были: {skipped}"
-def playlist_rows(playlists: dict, prefix: str, exclude=None):
-        return KIND
-    return text
-    ud["kind"] = kind
-        created = False
-        if not full: return "Альбом не найден."
-    text = f"{label}\nПлейлист «{playlist.title}»" + (" создан.\n" if created else ".\n")
-    except Exception as e:
-
     await query.answer()
-    else:
-        rows.append([BACK_BUTTON])
-        playlist = get_playlist(client, playlist_kind)
-        label = f"Трек: {cand['label']}"
-    
-        for pk, title in list(playlists.items())[:MAX_PLAYLIST_BUTTONS + 1]
-        raise ApplicationHandlerStop
-    if kind == "uncensor":
-    added, skipped = set_playlist_tracks(client, playlist, items)
-    except Exception: pass
-    return [
-    try:
-        items = [(t.id, full.id) for volume in (full.volumes or []) for t in volume if t.available]
-    text += f"Добавлено треков: {added}"
+    context.user_data.clear()
+    await query.edit_message_text("Что делаем?", reply_markup=KIND_KEYBOARD)
+    return KIND
+
+async def got_kind(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
     kind = query.data.split(":", 1)[1]
-        await query.edit_message_text("Откуда копировать?", reply_markup=InlineKeyboardMarkup(rows))
-    if new_name:
-
-
-        playlists = await asyncio.to_thread(list_playlists, ym_token(update.effective_user.id))
     ud = context.user_data
-    else:
-async def safe_edit(msg, text: str):
     ud.clear()
+    ud["kind"] = kind
+    try:
+        playlists = await asyncio.to_thread(list_playlists, ym_token(update.effective_user.id))
+    except Exception as e:
+        logging.exception("playlists failed")
+        await query.edit_message_text(f"Не получилось получить плейлисты: {e}", reply_markup=BACK_KEYBOARD)
+        return KIND
+    ud["playlists"] = {str(k): t for k, t in playlists}
+    
+    if kind == "uncensor":
+        rows = playlist_rows(ud["playlists"], "uncensor_src")
+        rows.append([BACK_BUTTON])
+        await query.edit_message_text("Выберите плейлист, чтобы создать его копию без цензуры:", reply_markup=InlineKeyboardMarkup(rows))
+    elif kind == "copy":
+        rows = playlist_rows(ud["playlists"], "src")
+        rows.append([BACK_BUTTON])
+        await query.edit_message_text("Откуда копировать?", reply_markup=InlineKeyboardMarkup(rows))
+    else:
         rows = playlist_rows(ud["playlists"], "pl")
         rows.append([InlineKeyboardButton("➕ Создать новый плейлист", callback_data="pl:new")])
         rows.append([BACK_BUTTON])
@@ -566,8 +559,56 @@ async def got_source(update: Update, context: ContextTypes.DEFAULT_TYPE):
     return PLAYLIST
 
 async def do_copy(update: Update, context: ContextTypes.DEFAULT_TYPE, msg, dst_kind, new_name):
+    ud = context.user_data
+    loop = asyncio.get_running_loop()
+    def progress(text: str): asyncio.run_coroutine_threadsafe(safe_edit(msg, text), loop)
+    try:
+        result = await asyncio.to_thread(copy_job, ym_token(update.effective_user.id), ud["src_kind"], dst_kind, new_name, progress)
+    except Exception as e:
+        logging.exception("copy failed")
+        result = f"Ошибка: {e}"
+    await safe_edit(msg, result)
+    await update.effective_chat.send_message("Что дальше?", reply_markup=KIND_KEYBOARD)
+    return KIND
+
+async def do_uncensor(update: Update, context: ContextTypes.DEFAULT_TYPE, msg, src_kind):
+    ud = context.user_data
+    loop = asyncio.get_running_loop()
+    def progress(text: str): asyncio.run_coroutine_threadsafe(safe_edit(msg, text), loop)
+    try:
+        result = await asyncio.to_thread(uncensor_job, ym_token(update.effective_user.id), src_kind, progress)
+    except Exception as e:
+        logging.exception("uncensor failed")
+        result = f"Ошибка: {e}"
+    await safe_edit(msg, result)
+    await update.effective_chat.send_message("Что дальше?", reply_markup=KIND_KEYBOARD)
+    return KIND
+
+async def got_playlist(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    ud = context.user_data
+    value = query.data.split(":", 1)[1]
+    if value == "new":
+        await query.edit_message_text("Напиши название нового плейлиста:", reply_markup=BACK_KEYBOARD)
+        return NEWNAME
+    if query.data.startswith("uncensor_src:"):
+        if "playlists" not in ud:
+            await query.edit_message_text("Диалог сбросился.", reply_markup=BACK_KEYBOARD)
+            return KIND
+        src_name = ud["playlists"].get(value, "плейлист")
+        await query.edit_message_text(f"Плейлист: {src_name}\nСоздаю копию без цензуры, это займёт пару минут...")
+        return await do_uncensor(update, context, query.message, value)
+    if ud.get("kind") == "copy":
+        if "src_kind" not in ud:
+            await query.edit_message_text("Диалог сбросился.", reply_markup=BACK_KEYBOARD)
+            return KIND
+        await query.edit_message_text("Копирую, это может занять несколько минут...")
+        return await do_copy(update, context, query.message, value, None)
+    if ud.get("kind") == "upload":
+        ud["playlist_kind"] = value
+        name = ud.get("playlists", {}).get(value, "плейлист")
         ud["playlist_name"] = name
-    rows.append([BACK_BUTTON])
         await query.edit_message_text(UPLOAD_PROMPT.format(name=name), reply_markup=BACK_KEYBOARD)
         return UPLOAD
     ud["playlist_kind"] = value
@@ -597,56 +638,52 @@ async def got_title(update: Update, context: ContextTypes.DEFAULT_TYPE):
     return CHOOSE
 
 async def got_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
     await query.answer()
-    return KIND
-    if not re.search(r"\.(mp3|m4a|flac|ogg|wav|aac)$", name, re.I):
     ud = context.user_data
-        await query.edit_message_text("Копирую, это может занять несколько минут...")
-        if "src_kind" not in ud:
-        text = f"✅ Загружено: {name}\nПлейлист «{ud.get('playlist_name', 'плейлист')}».\nМожешь прислать следующий файл."
-    await status.edit_text(text, reply_markup=BACK_KEYBOARD)
-    return CHOOSE
-    ud = context.user_data
-    status = await msg.reply_text(f"Загружаю «{name}»...")
-    name = (getattr(media, "file_name", None) or " ").strip() or "track.mp3"
-        await msg.edit_text("Ничего не нашлось. Напиши название ещё раз, можно вместе с исполнителем.", reply_markup=BACK_KEYBOARD)
+    cands = ud.get("cands")
+    idx = int(query.data.split(":", 1)[1])
+    if not cands or idx >= len(cands) or "kind" not in ud:
+        await query.edit_message_text("Диалог сбросился.", reply_markup=BACK_KEYBOARD)
         return KIND
-    if query.data.startswith("uncensor_src:"):
-            await query.edit_message_text("Диалог сбросился.", reply_markup=BACK_KEYBOARD)
-    rows = [[InlineKeyboardButton(c["label"][:60], callback_data=f"c:{i}")] for i, c in enumerate(cands)]
-        logging.exception("upload failed")
-    await safe_edit(msg, result)
-    if ud.get("kind") == "copy":
-        logging.exception("search failed")
-    except Exception as e:
-    try:
-    except Exception as e:
-        
-        return KIND
-    if (media.file_size or 0) > MAX_UPLOAD_BYTES:
-        result = f"Ошибка: {e}"
-        return NEWNAME
-            return KIND
-    await update.effective_chat.send_message("Что дальше?", reply_markup=KIND_KEYBOARD)
-    value = query.data.split(":", 1)[1]
-
-    loop = asyncio.get_running_loop()
-    except Exception as e:
-    return UPLOAD
-        return TITLE
     await query.edit_message_text("Добавляю...")
-        await msg.edit_text(f"Ошибка поиска: {e}", reply_markup=BACK_KEYBOARD)
-        logging.exception("job failed")
-    if value == "new":
-async def do_uncensor(update: Update, context: ContextTypes.DEFAULT_TYPE, msg, src_kind):
-    def progress(text: str): asyncio.run_coroutine_threadsafe(safe_edit(msg, text), loop)
-
-    ud["cands"] = cands
     try:
-        return TITLE
+        result = await asyncio.to_thread(run_job, ym_token(update.effective_user.id), ud["kind"], cands[idx], ud.get("playlist_kind"), ud.get("new_name", ""))
+    except Exception as e:
+        logging.exception("job failed")
         result = f"Ошибка: {e}"
+    await safe_edit(query.message, result)
+    await update.effective_chat.send_message("Что дальше?", reply_markup=KIND_KEYBOARD)
+    return KIND
+
+async def got_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    ud = context.user_data
+    msg = update.message
+    if ud.get("kind") != "upload" or "playlist_kind" not in ud:
+        await msg.reply_text("Диалог сбросился.", reply_markup=BACK_KEYBOARD)
+        return KIND
+    media = msg.audio or msg.document
+    name = (getattr(media, "file_name", None) or " ").strip() or "track.mp3"
+    if not re.search(r"\.(mp3|m4a|flac|ogg|wav|aac)$", name, re.I):
+        name += ".mp3"
+        
+    if (media.file_size or 0) > MAX_UPLOAD_BYTES:
+        await msg.reply_text(f"«{name}» больше 20 МБ, Telegram не даёт боту скачать такие файлы.", reply_markup=BACK_KEYBOARD)
+        return UPLOAD
+        
+    status = await msg.reply_text(f"Загружаю «{name}»...")
+    try:
+        tg_file = await media.get_file()
+        data = bytes(await tg_file.download_as_bytearray())
+        await asyncio.to_thread(upload_mp3, ym_token(update.effective_user.id), ud["playlist_kind"], name, data)
+        text = f"✅ Загружено: {name}\nПлейлист «{ud.get('playlist_name', 'плейлист')}».\nМожешь прислать следующий файл."
+    except Exception as e:
+        logging.exception("upload failed")
+        text = f"Ошибка загрузки «{name}»: {e}"
+    await status.edit_text(text, reply_markup=BACK_KEYBOARD)
+    return UPLOAD
+
 async def upload_hint(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not cands:
     await update.message.reply_text("Пришли mp3-файл или нажми «В главное меню».", reply_markup=BACK_KEYBOARD)
     return UPLOAD
 
