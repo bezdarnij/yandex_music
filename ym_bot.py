@@ -240,26 +240,42 @@ def refresh(client: Client, playlist):
     res = client.users_playlists(playlist.kind)
     return res[0] if isinstance(res, list) else res
 
-def set_playlist_tracks(client: Client, playlist, items, progress=None):
-    if not items:
-    batch_size = 200
+def set_playlist_tracks(client: Client, playlist, items):
+    """Полностью заменяет треки в плейлисте, гарантируя 100% сохранение порядка."""
+    uid = str(client.me.account.uid)
+    
+    # 1. Очищаем плейлист от старых треков
+    current_tracks = playlist.fetch_tracks() or []
+    if current_tracks:
+        diff_delete = [{
+            "op": "delete",
+            "from": 0,
+            "to": len(current_tracks),
+            "tracks": [{"id": str(t.id), "albumId": str(t.album_id)} if getattr(t, 'album_id', None) else {"id": str(t.id)} for t in current_tracks]
         }]
-    added = 0
-    """
-                {"id": str(t.id), "albumId": str(t.album_id)} if getattr(t, 'album_id', None) else {"id": str(t.id)}
-            "tracks": [
-            tracks_payload.append(track_obj)
-    items: список кортежей (track_id, album_id)
-    Полностью заменяет треки в плейлисте, гарантируя 100% сохранение порядка.
-            data={"diff": json.dumps(diff_delete), "revision": playlist.revision},
-            timeout=30,
-
         requests.post(
-        playlist = refresh(client, playlist)
-    """
-            
-            headers={"Authorization": f"OAuth {client.token}"},
             f"https://api.music.yandex.ru/users/{uid}/playlists/{playlist.kind}/change-relative",
+            data={"diff": json.dumps(diff_delete), "revision": playlist.revision},
+            headers={"Authorization": f"OAuth {client.token}"},
+            timeout=30,
+        )
+        playlist = refresh(client, playlist)
+
+    if not items:
+        return 0, 0
+
+    # 2. Вставляем новые треки строго по порядку пачками по 200 штук
+    added = 0
+    batch_size = 200
+    for i in range(0, len(items), batch_size):
+        batch = items[i:i + batch_size]
+        tracks_payload = []
+        for track_id, album_id in batch:
+            track_obj = {"id": str(track_id)}
+            if album_id:
+                track_obj["albumId"] = str(album_id)
+            tracks_payload.append(track_obj)
+            
         diff_insert = [{"op": "insert", "at": i, "tracks": tracks_payload}]
         
         resp = requests.post(
@@ -274,97 +290,137 @@ def set_playlist_tracks(client: Client, playlist, items, progress=None):
         else:
             logging.error(f"Ошибка при вставке пачки треков: {resp.text[:100]}")
             
-        if progress and i % 400 == 0:
-            progress(f"Расставляю треки: {min(i + batch_size, len(items))} из {len(items)}")
-            
     return added, 0
+
+def upload_mp3(token: str, playlist_kind, name: str, data: bytes) -> str:
+    client = Client(token).init()
+    uid = str(client.me.account.uid)
+    r = requests.post(
+        "https://api.music.yandex.ru/loader/upload-url",
+        params={"uid": uid, "playlist-id": f"{uid}:{playlist_kind}", "path": name},
+        headers={"Authorization": f"OAuth {token}"},
+        timeout=60,
+    )
+    r.raise_for_status()
+    post_target = r.json()["post-target"]
+    mime = mimetypes.guess_type(name)[0] or "audio/mpeg"
+    r = requests.post(
+        post_target,
+        files={"file": (name, data, mime)},
+        headers={"Origin": "https://music.yandex.ru", "Referer": "https://music.yandex.ru/"},
+        timeout=180,
+    )
+    if not r.ok:
+        raise RuntimeError(f"Яндекс не принял файл (код {r.status_code})")
+    return "ok"
 
 # ========== 4. ОСНОВНАЯ ЛОГИКА ЗАДАНИЙ ==========
 def uncensor_job(token: str, src_kind, progress=None) -> str:
-                        album_id = alt.albums[0].id
-    unchanged = 0
-                        replaced += 1
-        if available is False:
-        for track_id, album_id in batch:
-                else:
-    return added, 0
-            track_obj = {"id": str(track_id)}
-
-        
-            
-        if track_id_str in CENSOR_MAP:
-        tracks_payload = []
-    # 1. Очищаем плейлист от старых треков
-
-        resp = requests.post(
-        if resp.ok:
-        else:
-    # 2. Вставляем новые треки строго по порядку пачками по 200 штук
-        if progress and i % 400 == 0:
-            headers={"Authorization": f"OAuth {client.token}"},
-                    alt = found_tracks[0]
-    if not shorts:
-    """
-    batch_size = 200
-        batch = items[i:i + batch_size]
-        
-        chosen_id = track_id
-        requests.post(
-    items = []
-                        chosen_id = alt.id
-            playlist = refresh(client, playlist)
-            tracks_payload.append(track_obj)
+    """Скачивает файлы из базы и загружает их в Яндекс как UGC."""
+    client = Client(token).init()
+    src = get_playlist(client, src_kind)
     shorts = src.fetch_tracks() or []
-
-                if found_tracks and len(found_tracks) > 0:
-        )
-            timeout=30,
-            data={"diff": json.dumps(diff_insert), "revision": playlist.revision},
-                        unchanged += 1
-    """Создаёт копию плейлиста с заменой треков по базе FckCensorData."""
-                    unchanged += 1
+    
+    if not shorts:
         return "В исходном плейлисте нет треков."
         
-            f"https://api.music.yandex.ru/users/{uid}/playlists/{playlist.kind}/change-relative",
+    items = []
     replaced = 0
-        )
-    client = Client(token).init()
-            except Exception:
-            data={"diff": json.dumps(diff_delete), "revision": playlist.revision},
-        playlist = refresh(client, playlist)
-                unchanged += 1
-            time.sleep(0.2)
-        else:
-            unchanged += 1
-            
-        if album_id:
-            items.append((chosen_id, album_id))
-        else:
-            skipped += 1
-            
-        if progress and i % 20 == 0:
-            progress(f"Обрабатываю треки: {i}/{len(shorts)}")
-    
-    if not items:
-        return "Не нашлось доступных треков для добавления."
+    unchanged = 0
+    skipped = 0
     
     new_name = f"{src.title} (без цензуры)"
     dst, created = get_or_create_playlist(client, new_name)
     
     if str(dst.kind) == str(src.kind):
         return "Исходный и целевой плейлист совпадают. Переименуйте исходный плейлист."
-    
-    # Используем set_playlist_tracks вместо add_tracks
-    added, dup = set_playlist_tracks(client, dst, items, progress)
+        
+    for i, short in enumerate(shorts, 1):
+        track_id, album_id, available = short_info(short)
+        
+        if available is False:
+            skipped += 1
+            continue
+            
+        track_id_str = str(track_id)
+        
+        if track_id_str in CENSOR_MAP:
+            github_url = CENSOR_MAP[track_id_str]
+            
+            track = getattr(short, "track", None)
+            if track is None and hasattr(short, "fetch_track"):
+                try:
+                    track = short.fetch_track()
+                except Exception:
+                    track = None
+                    
+            orig_title = (track.title if track else "Без названия") or "Без названия"
+            orig_artist = ", ".join(a.name for a in (track.artists if track else []) if a.name) or "Неизвестный исполнитель"
+            
+            try:
+                if progress:
+                    progress(f"Скачиваю и проверяю {i}/{len(shorts)}")
+                
+                r = requests.get(github_url, timeout=60)
+                r.raise_for_status()
+                raw_data = r.content
+                
+                # Проверки файла
+                if raw_data.startswith(b'<') or b'404' in raw_data[:200] or b'Not Found' in raw_data[:200]:
+                    raise ValueError("Скачана HTML-страница или ошибка 404")
+                
+                if len(raw_data) < 100000:
+                    raise ValueError(f"Файл слишком маленький ({len(raw_data)} байт)")
+                
+                is_mp3 = raw_data.startswith(b'ID3') or raw_data.startswith(b'\xff\xfb') or raw_data.startswith(b'\xff\xfa')
+                is_flac = raw_data.startswith(b'fLaC')
+                is_m4a = len(raw_data) >= 8 and raw_data[4:8] in (b'ftyp', b'moov')
+                
+                if not (is_mp3 or is_flac or is_m4a):
+                    raise ValueError("Файл не имеет сигнатуры аудиоформата")
+                
+                fake_filename = f"{track_id_str}_temp.mp3"
+                
+                new_track_id = upload_raw_file(
+                    token, dst.kind, fake_filename, raw_data, 
+                    title=orig_title, artist=orig_artist
+                )
+                
+                items.append((new_track_id, None))
+                replaced += 1
+                
+            except Exception as e:
+                logging.error(f"❌ Ошибка загрузки {track_id_str} ({orig_title}): {e}")
+                if album_id:
+                    items.append((track_id, album_id))
+                else:
+                    skipped += 1
+        else:
+            if album_id:
+                items.append((track_id, album_id))
+                unchanged += 1
+            else:
+                skipped += 1
+                
+        if progress and i % 10 == 0:
+            progress(f"Обработано {i}/{len(shorts)}")
+            
+        time.sleep(0.3)
+        
+    if not items:
+        return "Не удалось добавить ни одного трека."
+        
+    if progress:
+        progress("Расставляю треки в правильном порядке...")
+        
+    added, dup = set_playlist_tracks(client, dst, items)
     
     text = f"«{src.title}» → «{dst.title}»" + (" (создан)" if created else " (обновлён)") + "\n"
     text += f"Добавлено треков: {added}"
-    if dup:
-        text += f", уже были: {dup}"
-    text += f"\n✅ Заменено на версию без цензуры (по базе): {replaced}"
+    if dup: text += f", уже были: {dup}"
+    text += f"\n✅ Загружено из GitHub и заменено: {replaced}"
     text += f"\n➖ Оставлено как есть (нет в базе): {unchanged}"
-    if skipped:
-        text += f"\n⚠️ Пропущено (недоступны/ошибка): {skipped}"
+    if skipped: text += f"\n⚠️ Пропущено (ошибка файла/недоступны): {skipped}"
     
     return text
 
