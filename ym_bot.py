@@ -40,6 +40,7 @@ MAX_UPLOAD_BYTES = 20 * 1024 * 1024
 UPLOAD_PROMPT = "Плейлист: {name}\nПришли mp3-файл (до 20 МБ)."
 MAX_PLAYLIST_BUTTONS = 40
 MAX_RESULTS = 8
+LIKED_KIND = "3"  # служебный плейлист «Мне нравится»
 KIND_PATTERN = "^kind:(track|album|copy|uncensor|upload)$"
 
 BACK_BUTTON = InlineKeyboardButton("⬅️ В главное меню", callback_data="menu")
@@ -211,9 +212,27 @@ def search_candidates(token: str, kind: str, query: str):
             if len(cands) >= MAX_RESULTS: break
     return cands
 
-def list_playlists(token: str):
+def list_playlists(token: str, with_liked: bool = True):
     client = Client(token).init()
-    return [(p.kind, p.title) for p in client.users_playlists_list()]
+    result = [(p.kind, p.title) for p in client.users_playlists_list()]
+    if with_liked:
+        result.insert(0, (LIKED_KIND, "❤️ Мне нравится"))
+    return result
+
+def add_to_liked(client: Client, items):
+    """Ставит лайки только новым трекам. Ничего не удаляет."""
+    liked = client.users_likes_tracks()
+    seen = {str(t.id) for t in (liked.tracks if liked else [])}
+    new = []
+    for track_id, album_id in items:
+        if str(track_id) in seen:
+            continue
+        seen.add(str(track_id))
+        new.append(f"{track_id}:{album_id}" if album_id else str(track_id))
+    for i in range(0, len(new), 200):
+        if not client.users_likes_tracks_add(new[i:i + 200]):
+            raise RuntimeError("Яндекс не добавил треки в «Мне нравится»")
+    return len(new), len(items) - len(new)
 
 def get_or_create_playlist(client: Client, name: str):
     for p in client.users_playlists_list():
@@ -229,63 +248,39 @@ def refresh(client: Client, playlist):
     res = client.users_playlists(playlist.kind)
     return res[0] if isinstance(res, list) else res
 
-def set_playlist_tracks(client: Client, playlist, items, progress=None):
-    """Полностью заменяет треки в плейлисте, сохраняя порядок (через change-relative)."""
+def insert_tracks(client: Client, playlist, items):
+    """Дописывает треки в конец плейлиста и возвращает обновлённый плейлист."""
     uid = str(client.me.account.uid)
-    
-    # 1. Очищаем плейлист от старых треков
-    current_tracks = playlist.fetch_tracks() or []
-    if current_tracks:
-        diff_delete = [{
-            "op": "delete",
-            "from": 0,
-            "to": len(current_tracks),
-            "tracks": [
-                {"id": str(t.id), "albumId": str(t.album_id)} if getattr(t, 'album_id', None) else {"id": str(t.id)}
-                for t in current_tracks
-            ]
-        }]
-        requests.post(
-            f"https://api.music.yandex.ru/users/{uid}/playlists/{playlist.kind}/change-relative",
-            data={"diff": json.dumps(diff_delete), "revision": playlist.revision},
-            headers={"Authorization": f"OAuth {client.token}"},
-            timeout=30,
-        )
-        playlist = refresh(client, playlist)
+    tracks = [{"id": str(t), "albumId": str(al)} if al else {"id": str(t)} for t, al in items]
+    diff = [{"op": "insert", "at": playlist.track_count or 0, "tracks": tracks}]
+    resp = requests.post(
+        f"https://api.music.yandex.ru/users/{uid}/playlists/{playlist.kind}/change-relative",
+        data={"diff": json.dumps(diff), "revision": playlist.revision},
+        headers={"Authorization": f"OAuth {client.token}"},
+        timeout=30,
+    )
+    if not resp.ok:
+        raise RuntimeError(f"Не удалось добавить треки (код {resp.status_code}): {resp.text[:100]}")
+    return refresh(client, playlist)
 
-    if not items:
-        return 0, 0
+def set_playlist_tracks(client: Client, playlist, items, progress=None):
+    """Добавляет только новые треки. Ничего не удаляет."""
+    if str(playlist.kind) == LIKED_KIND:
+        return add_to_liked(client, items)
 
-    # 2. Вставляем новые треки строго по порядку пачками по 200
-    added = 0
-    batch_size = 200
-    for i in range(0, len(items), batch_size):
-        batch = items[i:i + batch_size]
-        tracks_payload = []
-        for track_id, album_id in batch:
-            track_obj = {"id": str(track_id)}
-            if album_id:
-                track_obj["albumId"] = str(album_id)
-            tracks_payload.append(track_obj)
-            
-        diff_insert = [{"op": "insert", "at": i, "tracks": tracks_payload}]
-        
-        resp = requests.post(
-            f"https://api.music.yandex.ru/users/{uid}/playlists/{playlist.kind}/change-relative",
-            data={"diff": json.dumps(diff_insert), "revision": playlist.revision},
-            headers={"Authorization": f"OAuth {client.token}"},
-            timeout=30,
-        )
-        if resp.ok:
-            added += len(batch)
-            playlist = refresh(client, playlist)
-        else:
-            logging.error(f"Ошибка при вставке пачки треков: {resp.text[:100]}")
-            
-        if progress and i % 400 == 0:
-            progress(f"Расставляю треки: {min(i + batch_size, len(items))} из {len(items)}")
-            
-    return added, 0
+    playlist = refresh(client, playlist)
+    seen = {str(t.id) for t in (playlist.fetch_tracks() or [])}
+    new = []
+    for track_id, album_id in items:
+        if str(track_id) not in seen:
+            seen.add(str(track_id))
+            new.append((track_id, album_id))
+
+    for i in range(0, len(new), 200):
+        playlist = insert_tracks(client, playlist, new[i:i + 200])
+        if progress:
+            progress(f"Добавляю треки: {min(i + 200, len(new))} из {len(new)}")
+    return len(new), len(items) - len(new)
 
 def upload_mp3(token: str, playlist_kind, name: str, data: bytes) -> str:
     client = Client(token).init()
@@ -310,171 +305,117 @@ def upload_mp3(token: str, playlist_kind, name: str, data: bytes) -> str:
     return "ok"
 
 # ========== 4. ОСНОВНАЯ ЛОГИКА: ПЛЕЙЛИСТ БЕЗ ЦЕНЗУРЫ ==========
+def download_audio(url: str):
+    """Скачивает замену и проверяет, что это действительно аудио. 3 попытки."""
+    for attempt in range(3):
+        try:
+            r = requests.get(url, timeout=60)
+            r.raise_for_status()
+            data = r.content
+            break
+        except requests.RequestException:
+            if attempt == 2:
+                raise
+            time.sleep(2)
+    if len(data) < 100000:
+        raise ValueError(f"Файл слишком маленький ({len(data)} байт)")
+    if data.startswith((b"ID3", b"\xff\xfb", b"\xff\xfa", b"\xff\xf3", b"\xff\xf2")):
+        return data, ".mp3", "audio/mpeg"
+    if data.startswith(b"fLaC"):
+        return data, ".flac", "audio/flac"
+    if data.startswith(b"OggS"):
+        return data, ".ogg", "audio/ogg"
+    if data[4:8] == b"ftyp":
+        return data, ".m4a", "audio/mp4"
+    raise ValueError("Это не аудиофайл")
+
+def wait_for_track(client: Client, playlist, track_id: str):
+    """Ждёт (до минуты), пока загруженный файл появится в плейлисте."""
+    for _ in range(20):
+        time.sleep(3)
+        playlist = refresh(client, playlist)
+        if any(str(t.id) == track_id for t in (playlist.fetch_tracks() or [])):
+            return playlist, True
+    return playlist, False
+
 def uncensor_job(token: str, src_kind, progress=None) -> str:
-    """Последовательно обрабатывает каждый трек: если есть в базе — скачивает и загружает, если нет — добавляет оригинал."""
+    """Дописывает в копию только новые треки; заменённые берёт из FckCensorData."""
     client = Client(token).init()
     src = get_playlist(client, src_kind)
     shorts = src.fetch_tracks() or []
-    
     if not shorts:
         return "В исходном плейлисте нет треков."
-    
-    new_name = f"{src.title} (без цензуры)"
-    dst, created = get_or_create_playlist(client, new_name)
-    
+
+    dst, created = get_or_create_playlist(client, f"{src.title} (без цензуры)")
     if str(dst.kind) == str(src.kind):
         return "Исходный и целевой плейлист совпадают. Переименуйте исходный плейлист."
-    
-    # Очищаем плейлист, если он уже существовал
-    current_tracks = dst.fetch_tracks() or []
-    if current_tracks:
-        uid = str(client.me.account.uid)
-        diff_delete = [{
-            "op": "delete",
-            "from": 0,
-            "to": len(current_tracks),
-            "tracks": [
-                {"id": str(t.id), "albumId": str(t.album_id)} if getattr(t, 'album_id', None) else {"id": str(t.id)}
-                for t in current_tracks
-            ]
-        }]
-        requests.post(
-            f"https://api.music.yandex.ru/users/{uid}/playlists/{dst.kind}/change-relative",
-            data={"diff": json.dumps(diff_delete), "revision": dst.revision},
-            headers={"Authorization": f"OAuth {token}"},
-            timeout=30,
-        )
-        dst = refresh(client, dst)
-    
-    added = 0
-    replaced = 0
-    unchanged = 0
-    skipped = 0
-    failed = 0
-    uid = str(client.me.account.uid)
-    
-    # Последовательно обрабатываем каждый трек
+    dst = refresh(client, dst)
+
+    # что уже есть в копии: обычные треки по ID, загруженные файлы по названию и артисту
+    have_ids, have_uploads = set(), set()
+    for short in dst.fetch_tracks() or []:
+        have_ids.add(str(short.id))
+        if not str(short.id).isdigit():
+            t = short.track or short.fetch_track()
+            if t:
+                artist = getattr(t, "ugc_artist_name", None) or names(t.artists)
+                have_uploads.add(((t.title or "").lower(), artist.lower()))
+                have_uploads.add((t.title or "").lower())
+
+    original = replaced = already = skipped = 0
+    problems = []
+
     for i, short in enumerate(shorts, 1):
         track_id, album_id, available = short_info(short)
-        
-        if available is False:
+        track_id = str(track_id)
+        if progress and (i % 3 == 1 or track_id in CENSOR_MAP):
+            progress(f"Обрабатываю трек {i}/{len(shorts)}")
+
+        if track_id in have_ids:
+            already += 1
+            continue
+
+        # замену ищем раньше проверки доступности: она нужна и для недоступных треков
+        if track_id in CENSOR_MAP:
+            title = track_id
+            try:
+                track = short.track or short.fetch_track()
+                title = track.title or track_id
+                artist = names(track.artists)
+                if (title.lower(), artist.lower()) in have_uploads or f"{track_id}_unc" in " ".join(
+                        x for x in have_uploads if isinstance(x, str)):
+                    already += 1
+                    continue
+                data, ext, mime = download_audio(CENSOR_MAP[track_id])
+                # загрузчик сам добавляет файл в плейлист, второй раз не вставляем
+                new_id = upload_raw_file(token, dst.kind, f"{track_id}_unc{ext}", data, title, artist, mime)
+                dst, ready = wait_for_track(client, dst, new_id)
+                if ready:
+                    replaced += 1
+                else:
+                    problems.append(f"{title}: Яндекс ещё обрабатывает файл")
+                continue
+            except Exception as e:
+                logging.error(f"Замена {track_id} не удалась: {e}")
+                problems.append(f"{title}: замена не загрузилась, взят оригинал")
+
+        if available is False or not album_id:
             skipped += 1
             continue
-        
-        track_id_str = str(track_id)
-        
-        if progress:
-            progress(f"Обрабатываю трек {i}/{len(shorts)}")
-        
-        if track_id_str in CENSOR_MAP:
-            github_url = CENSOR_MAP[track_id_str]
-            
-            # Получаем метаданные оригинального трека
-            track = getattr(short, "track", None)
-            if track is None and hasattr(short, "fetch_track"):
-                try:
-                    track = short.fetch_track()
-                except Exception:
-                    track = None
-            
-            orig_title = (track.title if track else "Без названия") or "Без названия"
-            orig_artist = ", ".join(a.name for a in (track.artists if track else []) if a.name) or "Неизвестный исполнитель"
-            
-            try:
-                # Скачиваем файл
-                r = requests.get(github_url, timeout=60)
-                r.raise_for_status()
-                raw_data = r.content
-                
-                # === СТРОГАЯ ПРОВЕРКА АУДИОФАЙЛА ===
-                # 1. Проверка минимального размера (реальный трек не может весить меньше 100 КБ)
-                if len(raw_data) < 100000:
-                    raise ValueError(f"Файл слишком маленький ({len(raw_data)} байт)")
-                
-                # 2. Проверка магических байтов (сигнатура формата)
-                is_mp3 = raw_data.startswith(b'ID3') or raw_data.startswith(b'\xff\xfb') or raw_data.startswith(b'\xff\xfa') or raw_data.startswith(b'\xff\xf3') or raw_data.startswith(b'\xff\xf2')
-                is_flac = raw_data.startswith(b'fLaC')
-                is_ogg = raw_data.startswith(b'OggS')
-                is_m4a = len(raw_data) >= 8 and raw_data[4:8] in (b'ftyp', b'moov')
-                
-                if not (is_mp3 or is_flac or is_ogg or is_m4a):
-                    raise ValueError("Файл не является аудио (нет сигнатуры MP3/FLAC/OGG/M4A)")
-                
-                # 3. Определяем правильный MIME-тип и расширение
-                if is_mp3:
-                    mime = "audio/mpeg"
-                    ext = ".mp3"
-                elif is_flac:
-                    mime = "audio/flac"
-                    ext = ".flac"
-                elif is_ogg:
-                    mime = "audio/ogg"
-                    ext = ".ogg"
-                elif is_m4a:
-                    mime = "audio/mp4"
-                    ext = ".m4a"
-                
-                # Загружаем в Яндекс с правильным MIME-типом
-                fake_filename = f"{track_id_str}_unc{ext}"
-                new_track_id = upload_raw_file(token, dst.kind, fake_filename, raw_data, orig_title, orig_artist, mime)
-                
-                # Ждём, пока Яндекс полностью обработает файл
-                time.sleep(2)
-                
-                # Сразу добавляем в плейлист (в конец, сохраняя порядок)
-                diff_insert = [{"op": "insert", "at": dst.track_count, "tracks": [{"id": new_track_id}]}]
-                requests.post(
-                    f"https://api.music.yandex.ru/users/{uid}/playlists/{dst.kind}/change-relative",
-                    data={"diff": json.dumps(diff_insert), "revision": dst.revision},
-                    headers={"Authorization": f"OAuth {token}"},
-                    timeout=30,
-                )
-                dst = refresh(client, dst)
-                
-                replaced += 1
-                added += 1
-                
-            except Exception as e:
-                logging.error(f"❌ Ошибка загрузки {track_id_str} ({orig_title}): {e}")
-                # Если загрузка не удалась, добавляем оригинальный трек
-                if album_id:
-                    diff_insert = [{"op": "insert", "at": dst.track_count, "tracks": [{"id": track_id_str, "albumId": str(album_id)}]}]
-                    requests.post(
-                        f"https://api.music.yandex.ru/users/{uid}/playlists/{dst.kind}/change-relative",
-                        data={"diff": json.dumps(diff_insert), "revision": dst.revision},
-                        headers={"Authorization": f"OAuth {token}"},
-                        timeout=30,
-                    )
-                    dst = refresh(client, dst)
-                    unchanged += 1
-                    added += 1
-                else:
-                    failed += 1
-        else:
-            # Трека нет в базе — добавляем оригинальный сразу
-            if album_id:
-                diff_insert = [{"op": "insert", "at": dst.track_count, "tracks": [{"id": track_id_str, "albumId": str(album_id)}]}]
-                requests.post(
-                    f"https://api.music.yandex.ru/users/{uid}/playlists/{dst.kind}/change-relative",
-                    data={"diff": json.dumps(diff_insert), "revision": dst.revision},
-                    headers={"Authorization": f"OAuth {token}"},
-                    timeout=30,
-                )
-                dst = refresh(client, dst)
-                unchanged += 1
-                added += 1
-            else:
-                skipped += 1
-        
-        time.sleep(0.3)  # Пауза между треками
-    
-    text = f"«{src.title}» → «{dst.title}»" + (" (создан)" if created else " (обновлён)") + "\n"
-    text += f"Добавлено треков: {added}"
-    text += f"\n✅ Загружено из GitHub и заменено: {replaced}"
-    text += f"\n➖ Оставлено как есть (нет в базе): {unchanged}"
-    if skipped: text += f"\n⚠️ Пропущено (недоступны): {skipped}"
-    if failed: text += f"\n❌ Не удалось добавить: {failed}"
-    
+        try:
+            dst = insert_tracks(client, dst, [(track_id, album_id)])
+            have_ids.add(track_id)
+            original += 1
+        except Exception as e:
+            logging.error(f"Не добавился {track_id}: {e}")
+            problems.append(f"{track_id}: не добавился")
+            dst = refresh(client, dst)
+
+    text = f"«{src.title}» → «{dst.title}»" + (" (создан)" if created else "") + "\n"
+    text += f"✅ Заменено: {replaced}\n➖ Добавлено оригиналов: {original}"
+    if already: text += f"\nУже были: {already}"
+    if skipped: text += f"\n⚠️ Недоступны и без замены: {skipped}"
+    if problems: text += "\n❗ Проблемы:\n" + "\n".join(problems[:10])
     return text
 
 def copy_job(token: str, src_kind, dst_kind, new_name, progress=None) -> str:
@@ -573,7 +514,8 @@ async def got_kind(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ud.clear()
     ud["kind"] = kind
     try:
-        playlists = await asyncio.to_thread(list_playlists, ym_token(update.effective_user.id))
+        # в «Мне нравится» mp3 не загружаем
+        playlists = await asyncio.to_thread(list_playlists, ym_token(update.effective_user.id), kind != "upload")
     except Exception as e:
         logging.exception("playlists failed")
         await query.edit_message_text(f"Не получилось получить плейлисты: {e}", reply_markup=BACK_KEYBOARD)
