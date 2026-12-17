@@ -128,12 +128,17 @@ def upload_raw_file(token: str, playlist_kind: str, filename: str, data: bytes, 
     client = Client(token).init()
     uid = str(client.me.account.uid)
     
-    r = requests.post(
-        "https://api.music.yandex.ru/loader/upload-url",
-        params={"uid": uid, "playlist-id": f"{uid}:{playlist_kind}", "path": filename},
-        headers={"Authorization": f"OAuth {token}"},
-        timeout=60,
-    )
+    for attempt in range(5):
+        r = requests.post(
+            "https://api.music.yandex.ru/loader/upload-url",
+            params={"uid": uid, "playlist-id": f"{uid}:{playlist_kind}", "path": filename},
+            headers={"Authorization": f"OAuth {token}"},
+            timeout=60,
+        )
+        if r.status_code != 429:
+            break
+        logging.warning(f"Яндекс просит подождать перед загрузкой {filename}")
+        time.sleep(15 * (attempt + 1))
     r.raise_for_status()
     result = r.json()
     
@@ -158,21 +163,6 @@ def upload_raw_file(token: str, playlist_kind: str, filename: str, data: bytes, 
             raise RuntimeError(f"Яндекс не принял файл (код {r.status_code}): {r.text[:200]}")
         if not r.ok:
             logging.warning(f"Код {r.status_code} при отправке {filename}, проверю плейлист")
-    
-    # Ждём индексации файла
-    time.sleep(1.5)
-    
-    try:
-        resp = requests.post(
-            f"https://api.music.yandex.ru/ugc/tracks/{ugc_track_id}/change",
-            json={"title": title, "artist": artist},
-            headers={"Authorization": f"OAuth {token}", "Content-Type": "application/json"},
-            timeout=30,
-        )
-        if not resp.ok:
-            logging.warning(f"Не удалось установить метаданные для {ugc_track_id}: {resp.text[:100]}")
-    except Exception as e:
-        logging.warning(f"Ошибка при установке метаданных UGC: {e}")
     
     return str(ugc_track_id)
 
@@ -318,9 +308,15 @@ def download_audio(url: str):
     """Скачивает замену и проверяет, что это действительно аудио. 3 попытки."""
     for attempt in range(3):
         try:
-            r = requests.get(url, timeout=60)
-            r.raise_for_status()
-            data = r.content
+            deadline = time.monotonic() + 120
+            chunks = []
+            with requests.get(url, timeout=30, stream=True) as r:
+                r.raise_for_status()
+                for chunk in r.iter_content(65536):
+                    if time.monotonic() > deadline:
+                        raise requests.Timeout("скачивание дольше 2 минут")
+                    chunks.append(chunk)
+            data = b"".join(chunks)
             break
         except requests.RequestException:
             if attempt == 2:
@@ -357,7 +353,7 @@ def rollback(client: Client, playlist, baseline):
         playlist = refresh(client, playlist)
     return playlist
 
-def wait_for_track(client: Client, playlist, track_id: str, stop, before: set):
+def wait_for_track(client: Client, playlist, track_id: str, stop, before: set, report=None):
     """Ждёт, пока трек появится в плейлисте и станет доступен.
 
     Возвращает (плейлист, статус): "ready", "not_ready" (есть, но 3 минуты недоступен),
@@ -365,7 +361,15 @@ def wait_for_track(client: Client, playlist, track_id: str, stop, before: set):
     """
     start = time.monotonic()
     appeared = None
+    logged = start
     while not stop.wait(5):
+        if time.monotonic() - logged >= 30:
+            logged = time.monotonic()
+            waited = int(logged - start)
+            state = "есть в плейлисте, но недоступен" if appeared else "ещё не появился"
+            logging.info(f"Жду {track_id} уже {waited} с: {state}")
+            if report:
+                report(f"{waited} с, {state}")
         try:
             playlist = refresh(client, playlist)
             # ID в плейлисте может отличаться от ugc-track-id, поэтому годится любая новая запись
@@ -388,7 +392,7 @@ def wait_for_track(client: Client, playlist, track_id: str, stop, before: set):
 
 def set_meta(token: str, track_id: str, title: str, artist: str) -> bool:
     """Ставит название и артиста уже обработанному файлу. 3 попытки."""
-    for _ in range(3):
+    for attempt in range(5):
         try:
             r = requests.post(
                 f"https://api.music.yandex.ru/ugc/tracks/{track_id}/change",
@@ -401,7 +405,7 @@ def set_meta(token: str, track_id: str, title: str, artist: str) -> bool:
             logging.warning(f"Метаданные {track_id}: код {r.status_code}, {r.text[:200]}")
         except requests.RequestException as e:
             logging.warning(f"Метаданные {track_id}: {e}")
-        time.sleep(3)
+        time.sleep(10 * (attempt + 1))
     return False
 
 def uncensor_job(token: str, src_kind, state: dict, stop, progress=None) -> str:
@@ -462,6 +466,7 @@ def uncensor_job(token: str, src_kind, state: dict, stop, progress=None) -> str:
                         x for x in have_uploads if isinstance(x, str)):
                     already += 1
                     continue
+                logging.info(f"Трек {i}/{len(shorts)}: скачиваю {track_id}")
                 data, ext, mime = download_audio(CENSOR_MAP[track_id])
                 if stop.is_set():
                     break
@@ -477,7 +482,9 @@ def uncensor_job(token: str, src_kind, state: dict, stop, progress=None) -> str:
             else:
                 if progress:
                     progress(f"Трек {i}/{len(shorts)}: жду, пока Яндекс обработает «{title}»")
-                dst, status = wait_for_track(client, dst, new_id, stop, before)
+                dst, status = wait_for_track(
+                    client, dst, new_id, stop, before,
+                    report=(lambda t: progress(f"Трек {i}/{len(shorts)}: жду {t}")) if progress else None)
                 if status == "missing":
                     problems.append(f"{title}: не появился за 10 минут, сборка остановлена")
                     break
