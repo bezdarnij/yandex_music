@@ -383,7 +383,7 @@ def wait_for_track(client: Client, playlist, track_id: str, stop, before: set, r
     start = time.monotonic()
     appeared = None
     logged = start
-    while not stop.wait(5):
+    while not stop.wait(3):
         if time.monotonic() - logged >= 30:
             logged = time.monotonic()
             waited = int(logged - start)
@@ -405,7 +405,7 @@ def wait_for_track(client: Client, playlist, track_id: str, stop, before: set, r
                     return playlist, "ready"
         except Exception as e:
             logging.warning(f"Проверка {track_id} не удалась, повторю: {e}")
-        if appeared and time.monotonic() - appeared > 180:
+        if appeared and time.monotonic() - appeared > 30:
             return playlist, "not_ready"
         if not appeared and time.monotonic() - start > 600:
             return playlist, "missing"
@@ -474,6 +474,20 @@ def uncensor_job(token: str, src_kind, state: dict, stop, progress=None) -> str:
     original = replaced = already = skipped = 0
     problems = []
 
+    pending = []  # оригиналы, ждущие добавления: (track_id, album_id, short)
+
+    def flush():
+        nonlocal dst, original
+        if not pending:
+            return
+        try:
+            dst = insert_tracks(client, dst, [(t, al) for t, al, _ in pending])
+            original += len(pending)
+        except Exception as e:
+            logging.error(f"Пачка не добавилась: {e}")
+            problems.extend(f"{track_name(sh)}: не добавился" for _, _, sh in pending)
+        pending.clear()
+
     for i, short in enumerate(shorts, 1):
         if stop.is_set():
             break
@@ -501,6 +515,7 @@ def uncensor_job(token: str, src_kind, state: dict, stop, progress=None) -> str:
                 data, ext, mime = download_audio(CENSOR_MAP[track_id])
                 if stop.is_set():
                     break
+                flush()  # всё, что стоит раньше по порядку
                 # загрузчик сам добавляет файл в плейлист, второй раз не вставляем
                 dst = refresh(client, dst)
                 before = {str(t.id) for t in (dst.fetch_tracks() or [])}
@@ -531,15 +546,12 @@ def uncensor_job(token: str, src_kind, state: dict, stop, progress=None) -> str:
         if available is False or not album_id:
             skipped += 1
             continue
-        try:
-            dst = insert_tracks(client, dst, [(track_id, album_id)])
-            have_ids.add(track_id)
-            original += 1
-        except Exception as e:
-            logging.error(f"Не добавился {track_id}: {e}")
-            problems.append(f"{track_name(short)}: не добавился")
-            dst = refresh(client, dst)
+        pending.append((track_id, album_id, short))
+        have_ids.add(track_id)
+        if len(pending) >= 100:
+            flush()
 
+    flush()
     state["incomplete"] = bool(stop.is_set() or problems or skipped)
     text = "⏹ Остановлено.\n" if stop.is_set() else ""
     text += f"«{src.title}» → «{dst.title}»" + (" (создан)" if created else "") + "\n"
