@@ -357,7 +357,7 @@ def rollback(client: Client, playlist, baseline):
         playlist = refresh(client, playlist)
     return playlist
 
-def wait_for_track(client: Client, playlist, track_id: str, stop):
+def wait_for_track(client: Client, playlist, track_id: str, stop, before: set):
     """Ждёт, пока трек появится в плейлисте и станет доступен.
 
     Возвращает (плейлист, статус): "ready", "not_ready" (есть, но 3 минуты недоступен),
@@ -368,9 +368,14 @@ def wait_for_track(client: Client, playlist, track_id: str, stop):
     while not stop.wait(5):
         try:
             playlist = refresh(client, playlist)
-            if any(str(t.id) == track_id for t in (playlist.fetch_tracks() or [])):
+            # ID в плейлисте может отличаться от ugc-track-id, поэтому годится любая новая запись
+            new = [str(t.id) for t in (playlist.fetch_tracks() or []) if str(t.id) not in before]
+            if new:
+                found = track_id if track_id in new else new[-1]
+                if found != track_id:
+                    logging.info(f"ugc-track-id {track_id}, а в плейлисте {found}")
                 appeared = appeared or time.monotonic()
-                info = client.tracks([track_id])
+                info = client.tracks([found])
                 if info and info[0].available is not False:
                     return playlist, "ready"
         except Exception as e:
@@ -443,6 +448,9 @@ def uncensor_job(token: str, src_kind, state: dict, stop, progress=None) -> str:
                 if stop.is_set():
                     break
                 # загрузчик сам добавляет файл в плейлист, второй раз не вставляем
+                dst = refresh(client, dst)
+                before = {str(t.id) for t in (dst.fetch_tracks() or [])}
+                logging.info(f"Отправляю {track_id}: {ext}, {len(data) / 1e6:.1f} МБ")
                 new_id = upload_raw_file(token, dst.kind, f"{track_id}_unc{ext}", data, title, artist, mime)
             except Exception as e:
                 # файл точно не попал в Яндекс, можно брать оригинал
@@ -451,7 +459,7 @@ def uncensor_job(token: str, src_kind, state: dict, stop, progress=None) -> str:
             else:
                 if progress:
                     progress(f"Трек {i}/{len(shorts)}: жду, пока Яндекс обработает «{title}»")
-                dst, status = wait_for_track(client, dst, new_id, stop)
+                dst, status = wait_for_track(client, dst, new_id, stop, before)
                 if status == "missing":
                     problems.append(f"{title}: не появился за 10 минут, сборка остановлена")
                     break
