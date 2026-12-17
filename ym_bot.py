@@ -386,6 +386,24 @@ def wait_for_track(client: Client, playlist, track_id: str, stop, before: set):
             return playlist, "missing"
     return playlist, "stopped"
 
+def set_meta(token: str, track_id: str, title: str, artist: str) -> bool:
+    """Ставит название и артиста уже обработанному файлу. 3 попытки."""
+    for _ in range(3):
+        try:
+            r = requests.post(
+                f"https://api.music.yandex.ru/ugc/tracks/{track_id}/change",
+                json={"title": title, "artist": artist},
+                headers={"Authorization": f"OAuth {token}"},
+                timeout=30,
+            )
+            if r.ok:
+                return True
+            logging.warning(f"Метаданные {track_id}: код {r.status_code}, {r.text[:200]}")
+        except requests.RequestException as e:
+            logging.warning(f"Метаданные {track_id}: {e}")
+        time.sleep(3)
+    return False
+
 def uncensor_job(token: str, src_kind, state: dict, stop, progress=None) -> str:
     """Дописывает в копию только новые треки; заменённые берёт из FckCensorData."""
     client = Client(token).init()
@@ -467,6 +485,9 @@ def uncensor_job(token: str, src_kind, state: dict, stop, progress=None) -> str:
                     problems.append(f"{title}: загружен, но пока недоступен")
                 if status != "stopped":
                     replaced += 1
+                    found = [str(t.id) for t in (dst.fetch_tracks() or []) if str(t.id) not in before]
+                    if found and not set_meta(token, new_id if new_id in found else found[-1], title, artist):
+                        problems.append(f"{title}: не удалось поставить название")
                 continue
 
         if available is False or not album_id:
@@ -646,6 +667,15 @@ RETRY_KEYBOARD = InlineKeyboardMarkup([
     [BACK_BUTTON],
 ])
 
+async def keep_awake():
+    """Бесплатный Render засыпает без входящих запросов, поэтому во время сборки пингуем себя."""
+    while True:
+        await asyncio.sleep(300)
+        try:
+            await asyncio.to_thread(requests.get, BASE_URL, timeout=30)
+        except requests.RequestException as e:
+            logging.warning(f"Пинг не прошёл: {e}")
+
 async def run_uncensor(update: Update, msg, job: dict):
     loop = asyncio.get_running_loop()
 
@@ -663,6 +693,7 @@ async def run_uncensor(update: Update, msg, job: dict):
         except Exception:
             pass
 
+    pinger = asyncio.create_task(keep_awake())
     try:
         result = await asyncio.to_thread(
             uncensor_job, ym_token(update.effective_user.id), job["src"], job["state"], job["stop"], progress)
@@ -671,6 +702,7 @@ async def run_uncensor(update: Update, msg, job: dict):
         logging.exception("uncensor failed")
         result, retry = f"Ошибка: {e}", True
     finally:
+        pinger.cancel()
         job["running"] = False
     await edit(result, RETRY_KEYBOARD if retry else None)
     if not retry:
