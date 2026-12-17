@@ -378,7 +378,7 @@ def wait_for_track(client: Client, playlist, track_id: str, stop, before: set, r
     """Ждёт, пока трек появится в плейлисте и станет доступен.
 
     Возвращает (плейлист, статус): "ready", "not_ready" (есть, но 3 минуты недоступен),
-    "missing" (не появился за 10 минут) или "stopped".
+    "missing" (не появился за 3 минуты) или "stopped".
     """
     start = time.monotonic()
     appeared = None
@@ -407,7 +407,7 @@ def wait_for_track(client: Client, playlist, track_id: str, stop, before: set, r
             logging.warning(f"Проверка {track_id} не удалась, повторю: {e}")
         if appeared and time.monotonic() - appeared > 30:
             return playlist, "not_ready"
-        if not appeared and time.monotonic() - start > 600:
+        if not appeared and time.monotonic() - start > 180:
             return playlist, "missing"
     return playlist, "stopped"
 
@@ -474,6 +474,7 @@ def uncensor_job(token: str, src_kind, state: dict, stop, progress=None) -> str:
     original = replaced = already = skipped = 0
     problems = []
 
+    late = set()  # загрузки, не появившиеся вовремя
     pending = []  # оригиналы, ждущие добавления: (track_id, album_id, short)
 
     def flush():
@@ -516,32 +517,36 @@ def uncensor_job(token: str, src_kind, state: dict, stop, progress=None) -> str:
                 if stop.is_set():
                     break
                 flush()  # всё, что стоит раньше по порядку
-                # загрузчик сам добавляет файл в плейлист, второй раз не вставляем
-                dst = refresh(client, dst)
-                before = {str(t.id) for t in (dst.fetch_tracks() or [])}
-                logging.info(f"Отправляю {track_id}: {ext}, {len(data) / 1e6:.1f} МБ")
-                new_id = upload_raw_file(token, dst.kind, f"{track_id}_unc{ext}", data, title, artist, mime)
+                status = "missing"
+                for attempt in (1, 2):
+                    # загрузчик сам добавляет файл в плейлист, второй раз не вставляем
+                    dst = refresh(client, dst)
+                    before = {str(t.id) for t in (dst.fetch_tracks() or [])} | late
+                    logging.info(f"Отправляю {track_id} (попытка {attempt}): {ext}, {len(data) / 1e6:.1f} МБ")
+                    new_id = upload_raw_file(token, dst.kind, f"{track_id}_unc{ext}", data, title, artist, mime)
+                    if progress:
+                        progress(f"Трек {i}/{len(shorts)}: жду, пока Яндекс обработает «{title}»")
+                    dst, status = wait_for_track(
+                        client, dst, new_id, stop, before,
+                        report=(lambda t: progress(f"Трек {i}/{len(shorts)}: жду {t}")) if progress else None)
+                    if status != "missing":
+                        break
+                    late.add(new_id)  # если появится позже, уберём в конце
             except Exception as e:
-                # файл точно не попал в Яндекс, можно брать оригинал
                 logging.error(f"Замена {track_id} не удалась: {e}")
                 problems.append(f"{title}: замена не загрузилась, взят оригинал")
             else:
-                if progress:
-                    progress(f"Трек {i}/{len(shorts)}: жду, пока Яндекс обработает «{title}»")
-                dst, status = wait_for_track(
-                    client, dst, new_id, stop, before,
-                    report=(lambda t: progress(f"Трек {i}/{len(shorts)}: жду {t}")) if progress else None)
-                if status == "missing":
-                    problems.append(f"{title}: не появился за 10 минут, сборка остановлена")
+                if status == "stopped":
                     break
-                if status == "not_ready":
-                    problems.append(f"{title}: загружен, но пока недоступен")
-                if status != "stopped":
+                if status != "missing":
+                    if status == "not_ready":
+                        problems.append(f"{title}: загружен, но пока недоступен")
                     replaced += 1
                     found = [str(t.id) for t in (dst.fetch_tracks() or []) if str(t.id) not in before]
                     if found and not set_meta(token, new_id if new_id in found else found[-1], title, artist):
                         problems.append(f"{title}: не удалось поставить название")
-                continue
+                    continue
+                problems.append(f"{title}: Яндекс не обработал замену, взят оригинал")
 
         if available is False or not album_id:
             skipped += 1
@@ -552,6 +557,16 @@ def uncensor_job(token: str, src_kind, state: dict, stop, progress=None) -> str:
             flush()
 
     flush()
+
+    # опоздавшие замены убираем, чтобы не было дублей с оригиналом
+    if late:
+        try:
+            dst = refresh(client, dst)
+            keep = {str(t.id) for t in (dst.fetch_tracks() or [])} - late
+            dst = rollback(client, dst, keep)
+        except Exception as e:
+            logging.error(f"Не удалось убрать опоздавшие замены: {e}")
+
     state["incomplete"] = bool(stop.is_set() or problems or skipped)
     text = "⏹ Остановлено.\n" if stop.is_set() else ""
     text += f"«{src.title}» → «{dst.title}»" + (" (создан)" if created else "") + "\n"
