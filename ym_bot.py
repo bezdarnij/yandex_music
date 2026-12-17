@@ -355,23 +355,61 @@ def download_audio(url: str):
         return data, ".m4a", "audio/mp4"
     raise ValueError("Это не аудиофайл")
 
-def rollback(client: Client, playlist, baseline):
-    """Убирает только то, чего не было до первого запуска сборки."""
+def rollback(client: Client, playlist, baseline, stop=None):
+    """Убирает только то, чего не было до первого запуска. Соседние треки удаляет разом."""
     uid = str(client.me.account.uid)
-    playlist = refresh(client, playlist)
-    tracks = playlist.fetch_tracks() or []
-    for i in range(len(tracks) - 1, -1, -1):  # с конца, чтобы номера не съезжали
-        if str(tracks[i].id) in baseline:
-            continue
+    errors = 0
+    while not (stop and stop.is_set()):
+        playlist = refresh(client, playlist)
+        tracks = playlist.fetch_tracks() or []
+        extra = [i for i, t in enumerate(tracks) if str(t.id) not in baseline]
+        if not extra:
+            break
+        end = start = extra[-1]  # с конца, чтобы номера не съезжали
+        while start - 1 >= 0 and str(tracks[start - 1].id) not in baseline:
+            start -= 1
         resp = requests.post(
             f"https://api.music.yandex.ru/users/{uid}/playlists/{playlist.kind}/change-relative",
-            data={"diff": json.dumps([{"op": "delete", "from": i, "to": i + 1}]), "revision": playlist.revision},
+            data={"diff": json.dumps([{"op": "delete", "from": start, "to": end + 1}]), "revision": playlist.revision},
             headers={"Authorization": f"OAuth {client.token}"},
             timeout=30,
         )
         if not resp.ok:
-            raise RuntimeError(f"Не удалось откатить плейлист (код {resp.status_code})")
+            errors += 1
+            if errors >= 5:
+                raise RuntimeError(f"Не удалось откатить плейлист (код {resp.status_code})")
+            time.sleep(5 * errors)
+    return playlist
+
+def change_playlist(client: Client, playlist, op: dict):
+    """Одна правка плейлиста с повторами при 429."""
+    uid = str(client.me.account.uid)
+    for attempt in range(5):
         playlist = refresh(client, playlist)
+        resp = requests.post(
+            f"https://api.music.yandex.ru/users/{uid}/playlists/{playlist.kind}/change-relative",
+            data={"diff": json.dumps([op]), "revision": playlist.revision},
+            headers={"Authorization": f"OAuth {client.token}"},
+            timeout=30,
+        )
+        if resp.ok:
+            return refresh(client, playlist)
+        time.sleep(5 * (attempt + 1))
+    raise RuntimeError(f"Не удалось изменить плейлист (код {resp.status_code})")
+
+def put_in_place(client: Client, playlist, new_id: str, old_id: str):
+    """Ставит замену на место оригинала. Сначала вставка, потом удаление, чтобы ничего не потерять."""
+    playlist = refresh(client, playlist)
+    tracks = playlist.fetch_tracks() or []
+    ids = [str(t.id) for t in tracks]
+    pos, end = ids.index(old_id), ids.index(new_id)
+    entry = {"id": new_id}
+    if getattr(tracks[end], "album_id", None):
+        entry["albumId"] = str(tracks[end].album_id)
+    playlist = change_playlist(client, playlist, {"op": "insert", "at": pos, "tracks": [entry]})
+    # после вставки всё, что стояло с pos, сдвинулось на 1; удаляем с конца
+    for i in sorted([end + (end >= pos), pos + 1], reverse=True):
+        playlist = change_playlist(client, playlist, {"op": "delete", "from": i, "to": i + 1})
     return playlist
 
 def wait_for_track(client: Client, playlist, track_id: str, stop, before: set, report=None):
@@ -503,10 +541,17 @@ def uncensor_job(token: str, src_kind, state: dict, stop, progress=None) -> str:
     dst = refresh(client, dst)
 
     state["incomplete"] = True
-    if "baseline" in state:  # повторная попытка
+    only_failed = state.get("mode") == "failed"
+    if not only_failed:
+        state["failed"] = set()  # что не удалось заменить
+    if only_failed:
+        pass  # ничего не откатываем
+    elif "baseline" in state:  # сборка заново
         if progress:
             progress("Откатываю прошлую попытку...")
-        dst = rollback(client, dst, state["baseline"])
+        dst = rollback(client, dst, state["baseline"], stop)
+        if stop.is_set():
+            return "⏹ Остановлено во время отката. «Попробовать снова» продолжит его."
     else:
         state["baseline"] = {str(t.id) for t in (dst.fetch_tracks() or [])}
 
@@ -539,7 +584,13 @@ def uncensor_job(token: str, src_kind, state: dict, stop, progress=None) -> str:
             problems.extend(f"{track_name(sh)}: не добавился" for _, _, sh in pending)
         pending.clear()
 
+    present = set(have_ids)  # что лежит в копии сейчас
+    if only_failed:
+        have_ids -= state["failed"]
+
     for i, short in enumerate(shorts, 1):
+        if only_failed and str(short.id) not in state["failed"]:
+            continue
         if stop.is_set():
             break
         track_id, album_id, available = short_info(short)
@@ -547,7 +598,7 @@ def uncensor_job(token: str, src_kind, state: dict, stop, progress=None) -> str:
         if progress and (i % 3 == 1 or track_id in CENSOR_MAP):
             progress(f"Обрабатываю трек {i}/{len(shorts)}")
 
-        if track_id in have_ids:
+        if track_id in have_ids and track_id not in CENSOR_MAP:
             already += 1
             continue
 
@@ -585,6 +636,7 @@ def uncensor_job(token: str, src_kind, state: dict, stop, progress=None) -> str:
                     late.add(new_id)  # если появится позже, уберём в конце
             except Exception as e:
                 logging.error(f"Замена {track_id} не удалась: {e}")
+                state["failed"].add(track_id)
                 problems.append(f"{title}: замена не загрузилась, взят оригинал")
             else:
                 if status == "stopped":
@@ -596,9 +648,19 @@ def uncensor_job(token: str, src_kind, state: dict, stop, progress=None) -> str:
                     found = [str(t.id) for t in (dst.fetch_tracks() or []) if str(t.id) not in before]
                     if found and not set_meta(token, new_id if new_id in found else found[-1], title, artist):
                         problems.append(f"{title}: не удалось поставить название")
+                    state["failed"].discard(track_id)
+                    if track_id in present and found:  # встаём на место оригинала
+                        try:
+                            dst = put_in_place(client, dst, new_id if new_id in found else found[-1], track_id)
+                        except Exception as e:
+                            logging.error(f"Не переставил {track_id}: {e}")
+                            problems.append(f"{title}: не удалось поставить на место оригинала")
                     continue
+                state["failed"].add(track_id)
                 problems.append(f"{title}: Яндекс не обработал замену, взят оригинал")
 
+        if track_id in present:
+            continue  # оригинал уже на месте
         own = not track_id.isdigit()  # свой загруженный файл: альбома у него нет
         if available is False or (not album_id and not own):
             skipped += 1
@@ -781,10 +843,13 @@ async def do_copy(update: Update, context: ContextTypes.DEFAULT_TYPE, msg, dst_k
 JOBS = {}  # user_id -> состояние последней сборки
 
 STOP_KEYBOARD = InlineKeyboardMarkup([[InlineKeyboardButton("⏹ Остановить", callback_data="unc:stop")]])
-RETRY_KEYBOARD = InlineKeyboardMarkup([
-    [InlineKeyboardButton("🔁 Попробовать снова", callback_data="unc:retry")],
-    [BACK_BUTTON],
-])
+def retry_keyboard(state: dict):
+    rows = []
+    if state.get("failed"):
+        rows.append([InlineKeyboardButton(f"🔁 Повторить неудачные ({len(state['failed'])})", callback_data="unc:failed")])
+    rows.append([InlineKeyboardButton("♻️ Откатить и собрать заново", callback_data="unc:retry")])
+    rows.append([BACK_BUTTON])
+    return InlineKeyboardMarkup(rows)
 
 async def keep_awake():
     """Бесплатный Render засыпает без входящих запросов, поэтому во время сборки пингуем себя."""
@@ -823,7 +888,7 @@ async def run_uncensor(update: Update, msg, job: dict):
     finally:
         pinger.cancel()
         job["running"] = False
-    await edit(result, RETRY_KEYBOARD if retry else None)
+    await edit(result, retry_keyboard(job["state"]) if retry else None)
     if not retry:
         await update.effective_chat.send_message("Что дальше?", reply_markup=KIND_KEYBOARD)
 
@@ -848,6 +913,8 @@ async def uncensor_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer("Останавливаю...")
         return
     await query.answer()
+    if not job["running"]:
+        job["state"]["mode"] = "failed" if query.data == "unc:failed" else "full"
     await start_uncensor(update, context, query.message, job["src"], job["state"])
 
 async def got_playlist(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1014,7 +1081,7 @@ def main():
         fallbacks=[CallbackQueryHandler(to_menu, pattern="^menu$"), CommandHandler("cancel", cancel), CommandHandler("start", start)],
         allow_reentry=True,  # кнопки меню работают из любого шага
     )
-    app.add_handler(CallbackQueryHandler(uncensor_button, pattern="^unc:(stop|retry)$"))
+    app.add_handler(CallbackQueryHandler(uncensor_button, pattern="^unc:(stop|retry|failed)$"))
     app.add_handler(conv)
     app.add_handler(CallbackQueryHandler(stale))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, stale))
