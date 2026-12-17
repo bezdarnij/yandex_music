@@ -439,6 +439,56 @@ def track_name(short) -> str:
             time.sleep(3)
     return "трек без названия"
 
+def add_cover(data: bytes, ext: str, track, title: str, artist: str) -> bytes:
+    """Вшивает обложку оригинала и теги в файл. При ошибке возвращает файл как был."""
+    try:
+        import io
+        from mutagen.flac import FLAC, Picture
+        from mutagen.id3 import APIC, ID3, ID3NoHeaderError, TIT2, TPE1
+        from mutagen.mp4 import MP4, MP4Cover
+
+        cover = track.download_cover_bytes("400x400")
+        png = cover.startswith(b"\x89PNG")
+        mime = "image/png" if png else "image/jpeg"
+        buf = io.BytesIO(data)
+
+        if ext == ".mp3":
+            try:
+                tags = ID3(buf)
+            except ID3NoHeaderError:
+                tags = ID3()
+            tags.delall("APIC")
+            tags.add(APIC(encoding=3, mime=mime, type=3, desc="Cover", data=cover))
+            tags.add(TIT2(encoding=3, text=title))
+            tags.add(TPE1(encoding=3, text=artist))
+            buf.seek(0)
+            tags.save(buf, v2_version=3)
+        elif ext == ".m4a":
+            audio = MP4(buf)
+            if audio.tags is None:
+                audio.add_tags()
+            fmt = MP4Cover.FORMAT_PNG if png else MP4Cover.FORMAT_JPEG
+            audio["covr"] = [MP4Cover(cover, imageformat=fmt)]
+            audio["\xa9nam"] = title
+            audio["\xa9ART"] = artist
+            buf.seek(0)
+            audio.save(buf)
+        elif ext == ".flac":
+            audio = FLAC(buf)
+            pic = Picture()
+            pic.type, pic.mime, pic.data = 3, mime, cover
+            audio.clear_pictures()
+            audio.add_picture(pic)
+            audio["title"], audio["artist"] = title, artist
+            buf.seek(0)
+            audio.save(buf)
+        else:
+            return data
+        return buf.getvalue()
+    except Exception as e:
+        logging.warning(f"Обложку для «{title}» добавить не удалось: {e}")
+        return data
+
 def uncensor_job(token: str, src_kind, state: dict, stop, progress=None) -> str:
     """Дописывает в копию только новые треки; заменённые берёт из FckCensorData."""
     client = Client(token).init()
@@ -514,6 +564,7 @@ def uncensor_job(token: str, src_kind, state: dict, stop, progress=None) -> str:
                     continue
                 logging.info(f"Трек {i}/{len(shorts)}: скачиваю {track_id}")
                 data, ext, mime = download_audio(CENSOR_MAP[track_id])
+                data = add_cover(data, ext, track, title, artist)
                 if stop.is_set():
                     break
                 flush()  # всё, что стоит раньше по порядку
@@ -548,12 +599,15 @@ def uncensor_job(token: str, src_kind, state: dict, stop, progress=None) -> str:
                     continue
                 problems.append(f"{title}: Яндекс не обработал замену, взят оригинал")
 
-        if available is False or not album_id:
+        own = not track_id.isdigit()  # свой загруженный файл: альбома у него нет
+        if available is False or (not album_id and not own):
             skipped += 1
             continue
+        if own:
+            flush()  # отдельно, чтобы отказ не затронул пачку
         pending.append((track_id, album_id, short))
         have_ids.add(track_id)
-        if len(pending) >= 100:
+        if own or len(pending) >= 100:
             flush()
 
     flush()
@@ -827,6 +881,46 @@ async def got_playlist(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await query.edit_message_text(f"Плейлист: {name}\nНазвание трека или альбома:", reply_markup=BACK_KEYBOARD)
     return TITLE
 
+def create_playlist(token: str, name: str):
+    playlist, _ = get_or_create_playlist(Client(token).init(), name)
+    return playlist.kind, playlist.title
+
+async def got_newname(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    ud = context.user_data
+    name = update.message.text.strip()
+    kind = ud.get("kind")
+    if not kind or (kind == "copy" and "src_kind" not in ud):
+        await update.message.reply_text("Диалог сбросился.", reply_markup=BACK_KEYBOARD)
+        return KIND
+    if not name:
+        await update.message.reply_text("Название пустое, напиши ещё раз.", reply_markup=BACK_KEYBOARD)
+        return NEWNAME
+    if kind == "copy":
+        msg = await update.message.reply_text("Копирую, это может занять несколько минут...")
+        return await do_copy(update, context, msg, None, name)
+    if kind == "upload":
+        try:
+            pl_kind, title = await asyncio.to_thread(create_playlist, ym_token(update.effective_user.id), name)
+        except Exception as e:
+            logging.exception("create playlist failed")
+            await update.message.reply_text(f"Не получилось создать плейлист: {e}", reply_markup=BACK_KEYBOARD)
+            return NEWNAME
+        ud["playlist_kind"], ud["playlist_name"] = str(pl_kind), title
+        await update.message.reply_text(UPLOAD_PROMPT.format(name=title), reply_markup=BACK_KEYBOARD)
+        return UPLOAD
+    # сингл и альбом: плейлист создаст run_job после выбора трека
+    ud["new_name"] = name
+    await update.message.reply_text(f"Новый плейлист: {name}\nНазвание трека или альбома:", reply_markup=BACK_KEYBOARD)
+    return TITLE
+
+async def choose_button_hint(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text("Выбери плейлист кнопкой выше или вернись в меню.", reply_markup=BACK_KEYBOARD)
+    return PLAYLIST
+
+async def send_file_hint(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text("Жду аудиофайл (до 20 МБ).", reply_markup=BACK_KEYBOARD)
+    return UPLOAD
+
 async def got_title(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ud = context.user_data
     if "kind" not in ud:
@@ -911,12 +1005,14 @@ def main():
         entry_points=[CommandHandler("start", start), CallbackQueryHandler(got_kind, pattern=KIND_PATTERN), CallbackQueryHandler(to_menu, pattern="^menu$")],
         states={
             KIND: [CallbackQueryHandler(got_kind, pattern=KIND_PATTERN)],
-            PLAYLIST: [CallbackQueryHandler(got_source, pattern="^src:"), CallbackQueryHandler(got_playlist, pattern="^(pl:|uncensor_src:)")],
+            PLAYLIST: [CallbackQueryHandler(got_source, pattern="^src:"), CallbackQueryHandler(got_playlist, pattern="^(pl:|uncensor_src:)"), MessageHandler(filters.TEXT & ~filters.COMMAND, choose_button_hint)],
+            NEWNAME: [MessageHandler(filters.TEXT & ~filters.COMMAND, got_newname)],
             TITLE: [MessageHandler(filters.TEXT & ~filters.COMMAND, got_title)],
             CHOOSE: [CallbackQueryHandler(got_choice, pattern=r"^c:\d+$"), MessageHandler(filters.TEXT & ~filters.COMMAND, got_title)],
-            UPLOAD: [MessageHandler(filters.AUDIO | filters.Document.AUDIO, got_file)],
+            UPLOAD: [MessageHandler(filters.AUDIO | filters.Document.AUDIO, got_file), MessageHandler(~filters.COMMAND, send_file_hint)],
         },
         fallbacks=[CallbackQueryHandler(to_menu, pattern="^menu$"), CommandHandler("cancel", cancel), CommandHandler("start", start)],
+        allow_reentry=True,  # кнопки меню работают из любого шага
     )
     app.add_handler(CallbackQueryHandler(uncensor_button, pattern="^unc:(stop|retry)$"))
     app.add_handler(conv)
