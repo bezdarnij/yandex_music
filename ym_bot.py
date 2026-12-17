@@ -144,14 +144,20 @@ def upload_raw_file(token: str, playlist_kind: str, filename: str, data: bytes, 
         raise RuntimeError("Яндекс не дал адрес для загрузки")
     
     # Отправляем файл с правильным MIME-типом
-    r = requests.post(
-        post_target,
-        files={"file": (filename, data, mime)},
-        headers={"Origin": "https://music.yandex.ru", "Referer": "https://music.yandex.ru/"},
-        timeout=180,
-    )
-    if not r.ok:
-        raise RuntimeError(f"Яндекс не принял файл (код {r.status_code}): {r.text[:200]}")
+    try:
+        r = requests.post(
+            post_target,
+            files={"file": (filename, data, mime)},
+            headers={"Origin": "https://music.yandex.ru", "Referer": "https://music.yandex.ru/"},
+            timeout=180,
+        )
+    except requests.RequestException as e:
+        logging.warning(f"Связь оборвалась при отправке {filename}, проверю плейлист: {e}")
+    else:
+        if 400 <= r.status_code < 500:
+            raise RuntimeError(f"Яндекс не принял файл (код {r.status_code}): {r.text[:200]}")
+        if not r.ok:
+            logging.warning(f"Код {r.status_code} при отправке {filename}, проверю плейлист")
     
     # Ждём индексации файла
     time.sleep(1.5)
@@ -352,14 +358,28 @@ def rollback(client: Client, playlist, baseline):
     return playlist
 
 def wait_for_track(client: Client, playlist, track_id: str, stop):
-    """Ждёт (до минуты), пока загруженный файл появится в плейлисте."""
-    for _ in range(20):
-        if stop.wait(3):
-            break
-        playlist = refresh(client, playlist)
-        if any(str(t.id) == track_id for t in (playlist.fetch_tracks() or [])):
-            return playlist, True
-    return playlist, False
+    """Ждёт, пока трек появится в плейлисте и станет доступен.
+
+    Возвращает (плейлист, статус): "ready", "not_ready" (есть, но 3 минуты недоступен),
+    "missing" (не появился за 10 минут) или "stopped".
+    """
+    start = time.monotonic()
+    appeared = None
+    while not stop.wait(5):
+        try:
+            playlist = refresh(client, playlist)
+            if any(str(t.id) == track_id for t in (playlist.fetch_tracks() or [])):
+                appeared = appeared or time.monotonic()
+                info = client.tracks([track_id])
+                if info and info[0].available is not False:
+                    return playlist, "ready"
+        except Exception as e:
+            logging.warning(f"Проверка {track_id} не удалась, повторю: {e}")
+        if appeared and time.monotonic() - appeared > 180:
+            return playlist, "not_ready"
+        if not appeared and time.monotonic() - start > 600:
+            return playlist, "missing"
+    return playlist, "stopped"
 
 def uncensor_job(token: str, src_kind, state: dict, stop, progress=None) -> str:
     """Дописывает в копию только новые треки; заменённые берёт из FckCensorData."""
@@ -424,15 +444,22 @@ def uncensor_job(token: str, src_kind, state: dict, stop, progress=None) -> str:
                     break
                 # загрузчик сам добавляет файл в плейлист, второй раз не вставляем
                 new_id = upload_raw_file(token, dst.kind, f"{track_id}_unc{ext}", data, title, artist, mime)
-                dst, ready = wait_for_track(client, dst, new_id, stop)
-                if ready:
-                    replaced += 1
-                elif not stop.is_set():
-                    problems.append(f"{title}: Яндекс ещё обрабатывает файл")
-                continue
             except Exception as e:
+                # файл точно не попал в Яндекс, можно брать оригинал
                 logging.error(f"Замена {track_id} не удалась: {e}")
                 problems.append(f"{title}: замена не загрузилась, взят оригинал")
+            else:
+                if progress:
+                    progress(f"Трек {i}/{len(shorts)}: жду, пока Яндекс обработает «{title}»")
+                dst, status = wait_for_track(client, dst, new_id, stop)
+                if status == "missing":
+                    problems.append(f"{title}: не появился за 10 минут, сборка остановлена")
+                    break
+                if status == "not_ready":
+                    problems.append(f"{title}: загружен, но пока недоступен")
+                if status != "stopped":
+                    replaced += 1
+                continue
 
         if available is False or not album_id:
             skipped += 1
