@@ -129,12 +129,19 @@ def upload_raw_file(token: str, playlist_kind: str, filename: str, data: bytes, 
     uid = str(client.me.account.uid)
     
     for attempt in range(5):
-        r = requests.post(
-            "https://api.music.yandex.ru/loader/upload-url",
-            params={"uid": uid, "playlist-id": f"{uid}:{playlist_kind}", "path": filename},
-            headers={"Authorization": f"OAuth {token}"},
-            timeout=60,
-        )
+        try:
+            r = requests.post(
+                "https://api.music.yandex.ru/loader/upload-url",
+                params={"uid": uid, "playlist-id": f"{uid}:{playlist_kind}", "path": filename},
+                headers={"Authorization": f"OAuth {token}"},
+                timeout=60,
+            )
+        except requests.RequestException as e:
+            if attempt == 4:
+                raise
+            logging.warning(f"Связь оборвалась перед загрузкой {filename}: {e}")
+            time.sleep(10 * (attempt + 1))
+            continue
         if r.status_code != 429:
             break
         logging.warning(f"Яндекс просит подождать перед загрузкой {filename}")
@@ -248,19 +255,33 @@ def refresh(client: Client, playlist):
     return res[0] if isinstance(res, list) else res
 
 def insert_tracks(client: Client, playlist, items):
-    """Дописывает треки в конец плейлиста и возвращает обновлённый плейлист."""
+    """Дописывает треки в конец плейлиста. При 429 и обрывах связи повторяет."""
     uid = str(client.me.account.uid)
-    tracks = [{"id": str(t), "albumId": str(al)} if al else {"id": str(t)} for t, al in items]
-    diff = [{"op": "insert", "at": playlist.track_count or 0, "tracks": tracks}]
-    resp = requests.post(
-        f"https://api.music.yandex.ru/users/{uid}/playlists/{playlist.kind}/change-relative",
-        data={"diff": json.dumps(diff), "revision": playlist.revision},
-        headers={"Authorization": f"OAuth {client.token}"},
-        timeout=30,
-    )
-    if not resp.ok:
-        raise RuntimeError(f"Не удалось добавить треки (код {resp.status_code}): {resp.text[:100]}")
-    return refresh(client, playlist)
+    error = "нет ответа"
+    for attempt in range(6):
+        try:
+            playlist = refresh(client, playlist)
+            if attempt:  # прошлый запрос мог пройти, хотя ответ не дошёл
+                have = {str(t.id) for t in (playlist.fetch_tracks() or [])}
+                items = [(t, al) for t, al in items if str(t) not in have]
+                if not items:
+                    return playlist
+            tracks = [{"id": str(t), "albumId": str(al)} if al else {"id": str(t)} for t, al in items]
+            diff = [{"op": "insert", "at": playlist.track_count or 0, "tracks": tracks}]
+            resp = requests.post(
+                f"https://api.music.yandex.ru/users/{uid}/playlists/{playlist.kind}/change-relative",
+                data={"diff": json.dumps(diff), "revision": playlist.revision},
+                headers={"Authorization": f"OAuth {client.token}"},
+                timeout=30,
+            )
+            if resp.ok:
+                return refresh(client, playlist)
+            error = f"код {resp.status_code}: {resp.text[:100]}"
+        except Exception as e:
+            error = str(e)
+        logging.warning(f"Добавление не прошло ({attempt + 1}/6): {error}")
+        time.sleep(5 * (attempt + 1))
+    raise RuntimeError(f"Не удалось добавить треки: {error}")
 
 def set_playlist_tracks(client: Client, playlist, items, progress=None):
     """Добавляет только новые треки. Ничего не удаляет."""
@@ -408,6 +429,16 @@ def set_meta(token: str, track_id: str, title: str, artist: str) -> bool:
         time.sleep(10 * (attempt + 1))
     return False
 
+def track_name(short) -> str:
+    """«Артист — Название» для сообщений пользователю."""
+    for attempt in range(3):
+        try:
+            t = short.track or short.fetch_track()
+            return f"{names(t.artists)} — {t.title}"
+        except Exception:
+            time.sleep(3)
+    return "трек без названия"
+
 def uncensor_job(token: str, src_kind, state: dict, stop, progress=None) -> str:
     """Дописывает в копию только новые треки; заменённые берёт из FckCensorData."""
     client = Client(token).init()
@@ -457,10 +488,10 @@ def uncensor_job(token: str, src_kind, state: dict, stop, progress=None) -> str:
 
         # замену ищем раньше проверки доступности: она нужна и для недоступных треков
         if track_id in CENSOR_MAP:
-            title = track_id
+            title = track_name(short)
             try:
                 track = short.track or short.fetch_track()
-                title = track.title or track_id
+                title = track.title or title
                 artist = names(track.artists)
                 if (title.lower(), artist.lower()) in have_uploads or f"{track_id}_unc" in " ".join(
                         x for x in have_uploads if isinstance(x, str)):
@@ -506,7 +537,7 @@ def uncensor_job(token: str, src_kind, state: dict, stop, progress=None) -> str:
             original += 1
         except Exception as e:
             logging.error(f"Не добавился {track_id}: {e}")
-            problems.append(f"{track_id}: не добавился")
+            problems.append(f"{track_name(short)}: не добавился")
             dst = refresh(client, dst)
 
     state["incomplete"] = bool(stop.is_set() or problems or skipped)
@@ -515,7 +546,7 @@ def uncensor_job(token: str, src_kind, state: dict, stop, progress=None) -> str:
     text += f"✅ Заменено: {replaced}\n➖ Добавлено оригиналов: {original}"
     if already: text += f"\nУже были: {already}"
     if skipped: text += f"\n⚠️ Недоступны и без замены: {skipped}"
-    if problems: text += "\n❗ Проблемы:\n" + "\n".join(problems[:10])
+    if problems: text += "\n❗ Проблемы:\n" + "\n".join(problems[:30]) + (f"\n…и ещё {len(problems) - 30}" if len(problems) > 30 else "")
     return text
 
 def copy_job(token: str, src_kind, dst_kind, new_name, progress=None) -> str:
