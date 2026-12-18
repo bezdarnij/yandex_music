@@ -37,7 +37,9 @@ def ym_token(user_id: int) -> str:
     else:
         token = USER_TOKENS.get(user_id)
     if not token:
-        raise RuntimeError("Токен Яндекс.Музыки не задан, отправь /start")
+        if user_id in OWNER_IDS:
+            raise RuntimeError(f"Для твоего ID ({user_id}) не задан токен: добавь YM_TOKEN или YM_TOKEN_{user_id} в окружение Render")
+        raise RuntimeError("Токен Яндекс.Музыки не задан, отправь /start ТОКЕН")
     return token
 
 def get_client(token: str) -> Client:
@@ -445,6 +447,7 @@ def wait_for_track(client: Client, playlist, track_id: str, stop, before: set, r
                 appeared = appeared or time.monotonic()
                 info = client.tracks([found])
                 if info and info[0].available is not False:
+                    logging.info(f"{track_id}: готов за {int(time.monotonic() - start)} с")
                     return playlist, "ready"
         except Exception as e:
             logging.warning(f"Проверка {track_id} не удалась, повторю: {e}")
@@ -575,6 +578,7 @@ def uncensor_job(token: str, src_kind, state: dict, stop, progress=None) -> str:
     problems = []
 
     late = set()  # загрузки, не появившиеся вовремя
+    uploaded = {}  # id оригинала -> id замены в плейлисте
     skipped_shorts = []
     pending = []  # оригиналы, ждущие добавления: (track_id, album_id, short)
 
@@ -667,6 +671,8 @@ def uncensor_job(token: str, src_kind, state: dict, stop, progress=None) -> str:
                     if found and not set_meta(token, new_id if new_id in found else found[-1], title, artist):
                         problems.append(f"{title}: не удалось поставить название")
                     state["failed"].discard(track_id)
+                    if found:
+                        uploaded[track_id] = new_id if new_id in found else found[-1]
                     if track_id in present and found:  # встаём на место оригинала
                         try:
                             dst = put_in_place(client, dst, new_id if new_id in found else found[-1], track_id)
@@ -702,6 +708,20 @@ def uncensor_job(token: str, src_kind, state: dict, stop, progress=None) -> str:
             dst = rollback(client, dst, keep)
         except Exception as e:
             logging.error(f"Не удалось убрать опоздавшие замены: {e}")
+
+    # проверка в конце: все загруженные замены на месте, иначе их можно повторить
+    if uploaded:
+        try:
+            dst = refresh(client, dst)
+            now = {str(t.id) for t in (dst.fetch_tracks() or [])}
+            for src_id, rid in uploaded.items():
+                if rid not in now:
+                    state["failed"].add(src_id)
+                    replaced -= 1
+                    problems.append(f"{track_name(next(sh for sh in shorts if str(sh.id) == src_id))}: замена пропала из плейлиста")
+        except Exception as e:
+            logging.error(f"Итоговая проверка не удалась: {e}")
+            problems.append("Не удалось проверить итог, открой плейлист и посмотри")
 
     state["incomplete"] = bool(stop.is_set() or problems or skipped)
     text = "⏹ Остановлено.\n" if stop.is_set() else ""
@@ -776,17 +796,23 @@ def run_job(token: str, kind: str, cand: dict, playlist_kind, new_name) -> str:
 # ========== 5. TELEGRAM ДИАЛОГ ==========
 TOKEN_URL = "https://oauth.yandex.ru/authorize?response_type=token&client_id=23cabbbdc6cd418abb4b39c32c41195d"
 TOKEN_RE = re.compile(r"[A-Za-z0-9_\-]{30,200}")
+TOKEN_TOOL_URL = "https://github.com/MarshalX/yandex-music-token"
 TOKEN_HELP = (
-    "🔑 Нужен токен твоего аккаунта Яндекс.Музыки.\n\n"
-    "1. Лучше с компьютера открой инструменты разработчика (F12), вкладку «Сеть».\n"
-    "2. Открой ссылку кнопкой ниже, войди в Яндекс и разреши доступ.\n"
-    "3. Найди в адресе страницы или в запросах access_token=... и скопируй значение до знака &.\n"
-    "4. Отправь сюда: /start ТВОЙ_ТОКЕН\n\n"
-    "⚠️ Токен даёт доступ к твоему аккаунту. Присылай его, только если доверяешь владельцу бота. "
-    "Бот держит токен в памяти, не записывает на диск и забывает после перезапуска или засыпания "
-    "сервера. /logout удаляет его сразу."
+    "🔑 Чтобы пользоваться ботом, пришли токен своей Яндекс.Музыки.\n\n"
+    "Как его получить:\n"
+    "1. Нажми «Получить токен» ниже, войди в Яндекс и разреши доступ.\n"
+    "2. Тебя перекинет на music.yandex.ru, а в адресе будет ...#access_token=ТОКЕН&token_type=...\n"
+    "3. Скопируй всё между «access_token=» и «&». Удобнее с компьютера: в телефоне адрес может быстро "
+    "исчезнуть. Тогда открой ссылку в браузере на ПК или воспользуйся расширением по второй кнопке.\n"
+    "4. Отправь мне: /start ТВОЙ_ТОКЕН (можно и просто токен, без команды).\n\n"
+    "🔒 Токен даёт доступ к твоей Музыке, поэтому: я сразу удаляю твоё сообщение с ним, держу токен только "
+    "в памяти и не пишу на диск. Когда бесплатный сервер засыпает или перезапускается, токен забывается, "
+    "и его нужно прислать снова. /logout удаляет его сразу. Присылай токен, только если доверяешь владельцу бота."
 )
-TOKEN_KEYBOARD = InlineKeyboardMarkup([[InlineKeyboardButton("Получить токен", url=TOKEN_URL)]])
+TOKEN_KEYBOARD = InlineKeyboardMarkup([
+    [InlineKeyboardButton("🔑 Получить токен", url=TOKEN_URL)],
+    [InlineKeyboardButton("🧩 Расширение для токена", url=TOKEN_TOOL_URL)],
+])
 
 def forget_user(user_id: int):
     job = JOBS.pop(user_id, None)
