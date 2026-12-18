@@ -10,10 +10,11 @@ import re
 import threading
 import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 import requests
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
-    Application, ApplicationHandlerStop, CallbackQueryHandler, CommandHandler,
+    Application, ApplicationHandlerStop, BaseUpdateProcessor, CallbackQueryHandler, CommandHandler,
     ContextTypes, ConversationHandler, MessageHandler, TypeHandler, filters,
 )
 from yandex_music import Client
@@ -26,11 +27,25 @@ BOT_TOKEN = os.environ["BOT_TOKEN"]
 YM_TOKEN = os.environ.get("YM_TOKEN")
 OWNER_IDS = {int(x) for x in os.environ["OWNER_IDS"].replace(" ", "").split(",") if x}
 
+USER_TOKENS = {}  # токены гостей: только в памяти, пропадают при засыпании Render
+CLIENTS = {}
+
 def ym_token(user_id: int) -> str:
-    token = os.environ.get(f"YM_TOKEN_{user_id}") or YM_TOKEN
+    """Владельцам токен берётся из окружения, остальным только тот, что они прислали сами."""
+    if user_id in OWNER_IDS:
+        token = os.environ.get(f"YM_TOKEN_{user_id}") or YM_TOKEN
+    else:
+        token = USER_TOKENS.get(user_id)
     if not token:
-        raise RuntimeError(f"Для твоего ID ({user_id}) не задан токен Яндекс.Музыки")
+        raise RuntimeError("Токен Яндекс.Музыки не задан, отправь /start")
     return token
+
+def get_client(token: str) -> Client:
+    """Один клиент на токен, чтобы не тратить запрос на init() каждый раз."""
+    client = CLIENTS.get(token)
+    if client is None:
+        client = CLIENTS[token] = Client(token).init()
+    return client
 
 WEBHOOK_SECRET = os.environ["WEBHOOK_SECRET"]
 BASE_URL = os.environ.get("RENDER_EXTERNAL_URL") or os.environ["WEBHOOK_BASE_URL"]
@@ -125,7 +140,7 @@ def load_censor_map():
 # ========== 2. ЗАГРУЗКА ФАЙЛА КАК UGC С УСТАНОВКОЙ МЕТАДАННЫХ ==========
 def upload_raw_file(token: str, playlist_kind: str, filename: str, data: bytes, title: str, artist: str, mime: str = "audio/mpeg") -> str:
     """Загружает файл в Яндекс как UGC с правильным MIME-типом."""
-    client = Client(token).init()
+    client = get_client(token)
     uid = str(client.me.account.uid)
     
     for attempt in range(5):
@@ -197,7 +212,7 @@ def names(artists) -> str:
     return ", ".join(a.name for a in (artists or []) if a.name) or "Неизвестный исполнитель"
 
 def search_candidates(token: str, kind: str, query: str):
-    client = Client(token).init()
+    client = get_client(token)
     cands = []
     if kind == "album":
         res = client.search(query, type_="album")
@@ -219,7 +234,7 @@ def search_candidates(token: str, kind: str, query: str):
     return cands
 
 def list_playlists(token: str, with_liked: bool = True):
-    client = Client(token).init()
+    client = get_client(token)
     result = [(p.kind, p.title) for p in client.users_playlists_list()]
     if with_liked:
         result.insert(0, (LIKED_KIND, "❤️ Мне нравится"))
@@ -303,28 +318,16 @@ def set_playlist_tracks(client: Client, playlist, items, progress=None):
     return len(new), len(items) - len(new)
 
 def upload_mp3(token: str, playlist_kind, name: str, data: bytes) -> str:
-    client = Client(token).init()
-    uid = str(client.me.account.uid)
-    r = requests.post(
-        "https://api.music.yandex.ru/loader/upload-url",
-        params={"uid": uid, "playlist-id": f"{uid}:{playlist_kind}", "path": name},
-        headers={"Authorization": f"OAuth {token}"},
-        timeout=60,
-    )
-    r.raise_for_status()
-    post_target = r.json()["post-target"]
+    client = get_client(token)
+    playlist = get_playlist(client, playlist_kind)
+    before = {str(t.id) for t in (playlist.fetch_tracks() or [])}
     mime = mimetypes.guess_type(name)[0] or "audio/mpeg"
-    r = requests.post(
-        post_target,
-        files={"file": (name, data, mime)},
-        headers={"Origin": "https://music.yandex.ru", "Referer": "https://music.yandex.ru/"},
-        timeout=180,
-    )
-    if not r.ok:
-        raise RuntimeError(f"Яндекс не принял файл (код {r.status_code})")
-    return "ok"
+    new_id = upload_raw_file(token, playlist_kind, name, data, name, "", mime)
+    _, status = wait_for_track(client, playlist, new_id, threading.Event(), before)
+    if status == "missing":
+        raise RuntimeError("Яндекс принял файл, но он не появился в плейлисте за 3 минуты")
+    return status
 
-# ========== 4. ОСНОВНАЯ ЛОГИКА: ПЛЕЙЛИСТ БЕЗ ЦЕНЗУРЫ ==========
 def download_audio(url: str):
     """Скачивает замену и проверяет, что это действительно аудио. 3 попытки."""
     for attempt in range(3):
@@ -421,7 +424,9 @@ def wait_for_track(client: Client, playlist, track_id: str, stop, before: set, r
     start = time.monotonic()
     appeared = None
     logged = start
-    while not stop.wait(3):
+    delay = 1.5
+    while not stop.wait(delay):
+        delay = 3
         if time.monotonic() - logged >= 30:
             logged = time.monotonic()
             waited = int(logged - start)
@@ -529,7 +534,7 @@ def add_cover(data: bytes, ext: str, track, title: str, artist: str) -> bytes:
 
 def uncensor_job(token: str, src_kind, state: dict, stop, progress=None) -> str:
     """Дописывает в копию только новые треки; заменённые берёт из FckCensorData."""
-    client = Client(token).init()
+    client = get_client(token)
     src = get_playlist(client, src_kind)
     shorts = src.fetch_tracks() or []
     if not shorts:
@@ -570,6 +575,7 @@ def uncensor_job(token: str, src_kind, state: dict, stop, progress=None) -> str:
     problems = []
 
     late = set()  # загрузки, не появившиеся вовремя
+    skipped_shorts = []
     pending = []  # оригиналы, ждущие добавления: (track_id, album_id, short)
 
     def flush():
@@ -587,6 +593,18 @@ def uncensor_job(token: str, src_kind, state: dict, stop, progress=None) -> str:
     present = set(have_ids)  # что лежит в копии сейчас
     if only_failed:
         have_ids -= state["failed"]
+
+    queue = [str(sh.id) for sh in shorts if str(sh.id) in CENSOR_MAP]
+    if only_failed:
+        queue = [t for t in queue if t in state["failed"]]
+    pool = ThreadPoolExecutor(max_workers=2)
+    downloads = {}
+
+    def fetch(tid):
+        for nxt in queue[queue.index(tid):][:3]:
+            if nxt not in downloads:
+                downloads[nxt] = pool.submit(download_audio, CENSOR_MAP[nxt])
+        return downloads.pop(tid).result()
 
     for i, short in enumerate(shorts, 1):
         if only_failed and str(short.id) not in state["failed"]:
@@ -614,7 +632,7 @@ def uncensor_job(token: str, src_kind, state: dict, stop, progress=None) -> str:
                     already += 1
                     continue
                 logging.info(f"Трек {i}/{len(shorts)}: скачиваю {track_id}")
-                data, ext, mime = download_audio(CENSOR_MAP[track_id])
+                data, ext, mime = fetch(track_id)
                 data = add_cover(data, ext, track, title, artist)
                 if stop.is_set():
                     break
@@ -664,6 +682,7 @@ def uncensor_job(token: str, src_kind, state: dict, stop, progress=None) -> str:
         own = not track_id.isdigit()  # свой загруженный файл: альбома у него нет
         if available is False or (not album_id and not own):
             skipped += 1
+            skipped_shorts.append(short)
             continue
         if own:
             flush()  # отдельно, чтобы отказ не затронул пачку
@@ -673,6 +692,7 @@ def uncensor_job(token: str, src_kind, state: dict, stop, progress=None) -> str:
             flush()
 
     flush()
+    pool.shutdown(wait=False, cancel_futures=True)
 
     # опоздавшие замены убираем, чтобы не было дублей с оригиналом
     if late:
@@ -688,12 +708,14 @@ def uncensor_job(token: str, src_kind, state: dict, stop, progress=None) -> str:
     text += f"«{src.title}» → «{dst.title}»" + (" (создан)" if created else "") + "\n"
     text += f"✅ Заменено: {replaced}\n➖ Добавлено оригиналов: {original}"
     if already: text += f"\nУже были: {already}"
-    if skipped: text += f"\n⚠️ Недоступны и без замены: {skipped}"
+    if skipped:
+        text += f"\n⚠️ Недоступны и без замены: {skipped}"
+        text += "".join(f"\n• {track_name(sh)}" for sh in skipped_shorts[:25])
     if problems: text += "\n❗ Проблемы:\n" + "\n".join(problems[:30]) + (f"\n…и ещё {len(problems) - 30}" if len(problems) > 30 else "")
     return text
 
 def copy_job(token: str, src_kind, dst_kind, new_name, progress=None) -> str:
-    client = Client(token).init()
+    client = get_client(token)
     if not new_name and str(src_kind) == str(dst_kind):
         return "Исходный и целевой плейлист совпадают."
     src = get_playlist(client, src_kind)
@@ -704,7 +726,7 @@ def copy_job(token: str, src_kind, dst_kind, new_name, progress=None) -> str:
     unavailable = 0
     for short in shorts:
         track_id, album_id, available = short_info(short)
-        if available is False or not album_id:
+        if available is False or (not album_id and str(track_id).isdigit()):
             unavailable += 1
             continue
         items.append((track_id, album_id))
@@ -727,7 +749,7 @@ def copy_job(token: str, src_kind, dst_kind, new_name, progress=None) -> str:
     return text
 
 def run_job(token: str, kind: str, cand: dict, playlist_kind, new_name) -> str:
-    client = Client(token).init()
+    client = get_client(token)
     if kind == "album":
         full = client.albums_with_tracks(cand["id"])
         if not full: return "Альбом не найден."
@@ -752,10 +774,98 @@ def run_job(token: str, kind: str, cand: dict, playlist_kind, new_name) -> str:
     return text
 
 # ========== 5. TELEGRAM ДИАЛОГ ==========
-async def only_owner(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = update.effective_user
-    if not user or user.id not in OWNER_IDS:
+TOKEN_URL = "https://oauth.yandex.ru/authorize?response_type=token&client_id=23cabbbdc6cd418abb4b39c32c41195d"
+TOKEN_RE = re.compile(r"[A-Za-z0-9_\-]{30,200}")
+TOKEN_HELP = (
+    "🔑 Нужен токен твоего аккаунта Яндекс.Музыки.\n\n"
+    "1. Лучше с компьютера открой инструменты разработчика (F12), вкладку «Сеть».\n"
+    "2. Открой ссылку кнопкой ниже, войди в Яндекс и разреши доступ.\n"
+    "3. Найди в адресе страницы или в запросах access_token=... и скопируй значение до знака &.\n"
+    "4. Отправь сюда: /start ТВОЙ_ТОКЕН\n\n"
+    "⚠️ Токен даёт доступ к твоему аккаунту. Присылай его, только если доверяешь владельцу бота. "
+    "Бот держит токен в памяти, не записывает на диск и забывает после перезапуска или засыпания "
+    "сервера. /logout удаляет его сразу."
+)
+TOKEN_KEYBOARD = InlineKeyboardMarkup([[InlineKeyboardButton("Получить токен", url=TOKEN_URL)]])
+
+def forget_user(user_id: int):
+    job = JOBS.pop(user_id, None)
+    if job:
+        job["stop"].set()
+    token = USER_TOKENS.pop(user_id, None)
+    CLIENTS.pop(token, None)
+
+async def gate(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Пускает дальше владельцев и тех, кто уже прислал токен."""
+    user, chat = update.effective_user, update.effective_chat
+    if not user or not chat or chat.type != "private":
         raise ApplicationHandlerStop
+    if user.id in OWNER_IDS:
+        return
+
+    msg = update.message
+    text = (msg.text or "").strip() if msg else ""
+    if text == "/logout":
+        forget_user(user.id)
+        context.user_data.clear()
+        await chat.send_message("Токен удалён. Чтобы вернуться, отправь /start ТОКЕН.")
+        raise ApplicationHandlerStop
+
+    parts = text.split()
+    token = None
+    if len(parts) == 2 and parts[0] == "/start":
+        token = parts[1]
+    elif len(parts) == 1 and TOKEN_RE.fullmatch(text) and (user.id not in USER_TOKENS or text.startswith("y0_")):
+        token = text
+
+    if token:
+        try:
+            await msg.delete()  # чтобы токен не лежал в чате
+        except Exception:
+            pass
+        try:
+            client = await asyncio.to_thread(lambda: Client(token).init())
+            if not client.me.account.uid:
+                raise ValueError("нет аккаунта")
+        except Exception as e:
+            logging.warning(f"Токен пользователя не прошёл проверку: {type(e).__name__}")
+            await chat.send_message("Не получилось войти с этим токеном.\n\n" + TOKEN_HELP, reply_markup=TOKEN_KEYBOARD)
+            raise ApplicationHandlerStop
+        forget_user(user.id)
+        USER_TOKENS[user.id], CLIENTS[token] = token, client
+        context.user_data.clear()
+        await chat.send_message("✅ Вход выполнен. Что делаем?", reply_markup=KIND_KEYBOARD)
+        raise ApplicationHandlerStop
+
+    if user.id not in USER_TOKENS:
+        if update.callback_query:
+            await update.callback_query.answer()
+        await chat.send_message(TOKEN_HELP, reply_markup=TOKEN_KEYBOARD)
+        raise ApplicationHandlerStop
+
+class PerUserProcessor(BaseUpdateProcessor):
+    """Разные пользователи обслуживаются параллельно, один и тот же по очереди."""
+    def __init__(self):
+        super().__init__(64)
+        self.locks = {}
+
+    async def do_process_update(self, update, coroutine):
+        user = getattr(update, "effective_user", None)
+        async with self.locks.setdefault(user.id if user else 0, asyncio.Lock()):
+            await coroutine
+
+    async def initialize(self): pass
+    async def shutdown(self): pass
+
+async def post_init(app: Application):
+    asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=32))
+
+async def on_error(update, context: ContextTypes.DEFAULT_TYPE):
+    logging.error("Ошибка обработчика", exc_info=context.error)
+    if isinstance(update, Update) and update.effective_chat:
+        await update.effective_chat.send_message("Что-то пошло не так. Нажми /start и попробуй ещё раз.")
+
+BUILD_SLOTS = asyncio.Semaphore(3)  # больше сборок разом не помещается в память Render
 
 async def safe_edit(msg, text: str, markup=None):
     try: await msg.edit_text(text, reply_markup=markup)
@@ -782,6 +892,9 @@ async def to_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def got_kind(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
+    if JOBS.get(update.effective_user.id, {}).get("running"):
+        await query.answer("Идёт сборка: дождись конца или нажми «Остановить».", show_alert=True)
+        return None
     await query.answer()
     kind = query.data.split(":", 1)[1]
     ud = context.user_data
@@ -879,8 +992,15 @@ async def run_uncensor(update: Update, msg, job: dict):
 
     pinger = asyncio.create_task(keep_awake())
     try:
-        result = await asyncio.to_thread(
-            uncensor_job, ym_token(update.effective_user.id), job["src"], job["state"], job["stop"], progress)
+        if BUILD_SLOTS.locked():
+            await edit("Жду очереди: сейчас собирают другие пользователи.", STOP_KEYBOARD)
+        async with BUILD_SLOTS:
+            if job["stop"].is_set():
+                result = "⏹ Остановлено."
+                await edit(result, None)
+                return
+            result = await asyncio.to_thread(
+                uncensor_job, ym_token(update.effective_user.id), job["src"], job["state"], job["stop"], progress)
         retry = job["state"].get("incomplete", False)
     except Exception as e:
         logging.exception("uncensor failed")
@@ -949,7 +1069,7 @@ async def got_playlist(update: Update, context: ContextTypes.DEFAULT_TYPE):
     return TITLE
 
 def create_playlist(token: str, name: str):
-    playlist, _ = get_or_create_playlist(Client(token).init(), name)
+    playlist, _ = get_or_create_playlist(get_client(token), name)
     return playlist.kind, playlist.title
 
 async def got_newname(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1013,7 +1133,7 @@ async def got_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
     ud = context.user_data
-    cands = ud.get("cands")
+    cands = ud.pop("cands", None)  # второе нажатие не добавит трек дважды
     idx = int(query.data.split(":", 1)[1])
     if not cands or idx >= len(cands) or "kind" not in ud:
         await query.edit_message_text("Диалог сбросился.", reply_markup=BACK_KEYBOARD)
@@ -1056,18 +1176,24 @@ async def got_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
     return UPLOAD
 
 async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    job = JOBS.get(update.effective_user.id)
+    if job:
+        job["stop"].set()
     context.user_data.clear()
     await update.message.reply_text("Отменено. /start чтобы начать заново.")
     return ConversationHandler.END
 
 async def stale(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.callback_query: await update.callback_query.answer()
-    await update.effective_chat.send_message("Диалог сбросился. Нажми /start.")
+    if update.callback_query:
+        await update.callback_query.answer("Эта кнопка устарела")
+    await update.effective_chat.send_message("Выбери действие:", reply_markup=KIND_KEYBOARD)
 
 def main():
     load_censor_map()
-    app = Application.builder().token(BOT_TOKEN).build()
-    app.add_handler(TypeHandler(Update, only_owner), group=-1)
+    app = (Application.builder().token(BOT_TOKEN)
+           .concurrent_updates(PerUserProcessor()).post_init(post_init).build())
+    app.add_handler(TypeHandler(Update, gate), group=-1)
+    app.add_error_handler(on_error)
     conv = ConversationHandler(
         entry_points=[CommandHandler("start", start), CallbackQueryHandler(got_kind, pattern=KIND_PATTERN), CallbackQueryHandler(to_menu, pattern="^menu$")],
         states={
