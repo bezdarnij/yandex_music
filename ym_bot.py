@@ -73,6 +73,7 @@ KIND_KEYBOARD = InlineKeyboardMarkup([
 
 # ========== 1. ЗАГРУЗКА БАЗЫ ЗАМЕН (ИСПРАВЛЕНО: читает и tracks, и trackIds) ==========
 CENSOR_MAP = {}
+CENSOR_READY = threading.Event()
 
 def load_censor_map():
     """Загружает базу замен. Формирует прямые URL для скачивания файлов с GitHub."""
@@ -136,7 +137,9 @@ def load_censor_map():
                         new_map[censored_id] = final_url
       except Exception as e:
         logging.error(f"⚠️ Не удалось загрузить список {url}: {e}")
-    CENSOR_MAP = new_map
+    if new_map:
+        CENSOR_MAP = new_map
+    CENSOR_READY.set()
     logging.info(f"✅ Загружено {len(CENSOR_MAP)} замен треков.")
 
 # ========== 2. ЗАГРУЗКА ФАЙЛА КАК UGC С УСТАНОВКОЙ МЕТАДАННЫХ ==========
@@ -564,6 +567,10 @@ def add_cover(data: bytes, ext: str, track, title: str, artist: str) -> bytes:
 
 def uncensor_job(token: str, src_kind, state: dict, stop, progress=None) -> str:
     """Дописывает в копию только новые треки; заменённые берёт из FckCensorData."""
+    if not CENSOR_READY.wait(120) or not CENSOR_MAP:
+        load_censor_map()  # одна повторная попытка
+        if not CENSOR_MAP:
+            return "База замен сейчас недоступна (GitHub не ответил). Попробуй через пару минут."
     client = get_client(token)
     src = get_playlist(client, src_kind)
     shorts = src.fetch_tracks() or []
@@ -920,8 +927,41 @@ class PerUserProcessor(BaseUpdateProcessor):
     async def initialize(self): pass
     async def shutdown(self): pass
 
+async def keep_alive():
+    """Бесплатный Render усыпляет сервис через 15 минут без входящих запросов: пингуем свой публичный адрес."""
+    await asyncio.sleep(60)
+    while True:
+        try:
+            r = await asyncio.to_thread(requests.get, f"{BASE_URL}/health", timeout=30)
+            logging.info(f"Пинг /health: {r.status_code}")
+        except requests.RequestException as e:
+            logging.warning(f"Пинг не прошёл: {e}")
+        await asyncio.sleep(600)
+
+def add_health_route():
+    """GET / и /health отвечают 200: для внешнего монитора (UptimeRobot) и самопинга."""
+    try:
+        import tornado.web
+        from telegram.ext._utils import webhookhandler
+
+        class Health(tornado.web.RequestHandler):
+            def get(self):
+                self.write("ok")
+            head = get
+
+        original_init = webhookhandler.WebhookAppClass.__init__
+
+        def patched(self, *a, **k):
+            original_init(self, *a, **k)
+            self.add_handlers(r".*", [(r"/health/?", Health), (r"/?", Health)])
+
+        webhookhandler.WebhookAppClass.__init__ = patched
+    except Exception as e:
+        logging.warning(f"Маршрут /health не добавлен: {e}")
+
 async def post_init(app: Application):
     asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=32))
+    app.create_task(keep_alive())
 
 async def on_error(update, context: ContextTypes.DEFAULT_TYPE):
     logging.error("Ошибка обработчика", exc_info=context.error)
@@ -1252,7 +1292,8 @@ async def stale(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.effective_chat.send_message("Выбери действие:", reply_markup=KIND_KEYBOARD)
 
 def main():
-    load_censor_map()
+    threading.Thread(target=load_censor_map, daemon=True).start()  # не задерживаем запуск бота
+    add_health_route()
     app = (Application.builder().token(BOT_TOKEN)
            .concurrent_updates(PerUserProcessor()).post_init(post_init).build())
     app.add_handler(TypeHandler(Update, gate), group=-1)
@@ -1274,7 +1315,7 @@ def main():
     app.add_handler(conv)
     app.add_handler(CallbackQueryHandler(stale))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, stale))
-    app.run_webhook(listen="0.0.0.0", port=PORT, url_path=WEBHOOK_SECRET, webhook_url=f"{BASE_URL}/{WEBHOOK_SECRET}", secret_token=WEBHOOK_SECRET)
+    app.run_webhook(listen="0.0.0.0", port=PORT, url_path=WEBHOOK_SECRET, webhook_url=f"{BASE_URL}/{WEBHOOK_SECRET}", secret_token=WEBHOOK_SECRET, bootstrap_retries=5)
 
 # ВАЖНО: исправлена опечатка (было "if name == 'main':")
 if __name__ == "__main__":
