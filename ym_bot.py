@@ -242,7 +242,7 @@ def list_playlists(token: str, with_liked: bool = True):
         result.insert(0, (LIKED_KIND, "❤️ Мне нравится"))
     return result
 
-def add_to_liked(client: Client, items):
+def add_to_liked(client: Client, items, newest_first=False):
     """Ставит лайки только новым трекам. Ничего не удаляет."""
     liked = client.users_likes_tracks()
     seen = {str(t.id) for t in (liked.tracks if liked else [])}
@@ -252,6 +252,19 @@ def add_to_liked(client: Client, items):
             continue
         seen.add(str(track_id))
         new.append(f"{track_id}:{album_id}" if album_id else str(track_id))
+    if newest_first:
+        # свежий лайк встаёт наверх, поэтому ставим с последнего трека: сверху получится порядок альбома
+        for t in reversed(new):
+            for attempt in range(4):
+                try:
+                    if client.users_likes_tracks_add([t]):
+                        break
+                except Exception as e:
+                    logging.warning(f"Лайк {t}: {e}")
+                time.sleep(3 * (attempt + 1))
+            else:
+                raise RuntimeError("Яндекс не добавил треки в «Мне нравится»")
+        return len(new), len(items) - len(new)
     for i in range(0, len(new), 200):
         if not client.users_likes_tracks_add(new[i:i + 200]):
             raise RuntimeError("Яндекс не добавил треки в «Мне нравится»")
@@ -271,7 +284,7 @@ def refresh(client: Client, playlist):
     res = client.users_playlists(playlist.kind)
     return res[0] if isinstance(res, list) else res
 
-def insert_tracks(client: Client, playlist, items):
+def insert_tracks(client: Client, playlist, items, at=None):
     """Дописывает треки в конец плейлиста. При 429 и обрывах связи повторяет."""
     uid = str(client.me.account.uid)
     error = "нет ответа"
@@ -284,7 +297,7 @@ def insert_tracks(client: Client, playlist, items):
                 if not items:
                     return playlist
             tracks = [{"id": str(t), "albumId": str(al)} if al else {"id": str(t)} for t, al in items]
-            diff = [{"op": "insert", "at": playlist.track_count or 0, "tracks": tracks}]
+            diff = [{"op": "insert", "at": playlist.track_count or 0 if at is None else at, "tracks": tracks}]
             resp = requests.post(
                 f"https://api.music.yandex.ru/users/{uid}/playlists/{playlist.kind}/change-relative",
                 data={"diff": json.dumps(diff), "revision": playlist.revision},
@@ -300,10 +313,10 @@ def insert_tracks(client: Client, playlist, items):
         time.sleep(5 * (attempt + 1))
     raise RuntimeError(f"Не удалось добавить треки: {error}")
 
-def set_playlist_tracks(client: Client, playlist, items, progress=None):
+def set_playlist_tracks(client: Client, playlist, items, progress=None, at_start=False):
     """Добавляет только новые треки. Ничего не удаляет."""
     if str(playlist.kind) == LIKED_KIND:
-        return add_to_liked(client, items)
+        return add_to_liked(client, items, newest_first=at_start)
 
     playlist = refresh(client, playlist)
     seen = {str(t.id) for t in (playlist.fetch_tracks() or [])}
@@ -314,7 +327,7 @@ def set_playlist_tracks(client: Client, playlist, items, progress=None):
             new.append((track_id, album_id))
 
     for i in range(0, len(new), 200):
-        playlist = insert_tracks(client, playlist, new[i:i + 200])
+        playlist = insert_tracks(client, playlist, new[i:i + 200], at=i if at_start else None)
         if progress:
             progress(f"Добавляю треки: {min(i + 200, len(new))} из {len(new)}")
     return len(new), len(items) - len(new)
@@ -416,6 +429,20 @@ def put_in_place(client: Client, playlist, new_id: str, old_id: str):
     for i in sorted([end + (end >= pos), pos + 1], reverse=True):
         playlist = change_playlist(client, playlist, {"op": "delete", "from": i, "to": i + 1})
     return playlist
+
+def move_to(client: Client, playlist, track_id: str, pos: int):
+    """Переносит трек на позицию pos: сначала вставка копии, потом удаление старой записи."""
+    playlist = refresh(client, playlist)
+    tracks = playlist.fetch_tracks() or []
+    ids = [str(t.id) for t in tracks]
+    end = len(ids) - 1 - ids[::-1].index(track_id)  # последняя запись
+    if end <= pos:
+        return playlist
+    entry = {"id": track_id}
+    if getattr(tracks[end], "album_id", None):
+        entry["albumId"] = str(tracks[end].album_id)
+    playlist = change_playlist(client, playlist, {"op": "insert", "at": pos, "tracks": [entry]})
+    return change_playlist(client, playlist, {"op": "delete", "from": end + 1, "to": end + 2})
 
 def wait_for_track(client: Client, playlist, track_id: str, stop, before: set, report=None):
     """Ждёт, пока трек появится в плейлисте и станет доступен.
@@ -582,13 +609,16 @@ def uncensor_job(token: str, src_kind, state: dict, stop, progress=None) -> str:
     skipped_shorts = []
     pending = []  # оригиналы, ждущие добавления: (track_id, album_id, short)
 
+    head = 0  # сколько новых треков уже стоит в начале; следующие идут за ними
+
     def flush():
-        nonlocal dst, original
+        nonlocal dst, original, head
         if not pending:
             return
         try:
-            dst = insert_tracks(client, dst, [(t, al) for t, al, _ in pending])
+            dst = insert_tracks(client, dst, [(t, al) for t, al, _ in pending], at=head)
             original += len(pending)
+            head += len(pending)
         except Exception as e:
             logging.error(f"Пачка не добавилась: {e}")
             problems.extend(f"{track_name(sh)}: не добавился" for _, _, sh in pending)
@@ -679,6 +709,13 @@ def uncensor_job(token: str, src_kind, state: dict, stop, progress=None) -> str:
                         except Exception as e:
                             logging.error(f"Не переставил {track_id}: {e}")
                             problems.append(f"{title}: не удалось поставить на место оригинала")
+                    elif found:  # новый трек: его место в начале, после предыдущих новых
+                        try:
+                            dst = move_to(client, dst, uploaded[track_id], head)
+                            head += 1
+                        except Exception as e:
+                            logging.error(f"Не поставил {track_id} в начало: {e}")
+                            problems.append(f"{title}: остался в конце плейлиста")
                     continue
                 state["failed"].add(track_id)
                 problems.append(f"{title}: Яндекс не обработал замену, взят оригинал")
@@ -787,7 +824,7 @@ def run_job(token: str, kind: str, cand: dict, playlist_kind, new_name) -> str:
         playlist = get_playlist(client, playlist_kind)
         created = False
         
-    added, skipped = set_playlist_tracks(client, playlist, items)
+    added, skipped = set_playlist_tracks(client, playlist, items, at_start=True)  # альбомы и синглы кладём в начало
     text = f"{label}\nПлейлист «{playlist.title}»" + (" создан.\n" if created else ".\n")
     text += f"Добавлено треков: {added}"
     if skipped: text += f", уже были: {skipped}"
