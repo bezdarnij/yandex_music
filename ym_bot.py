@@ -930,14 +930,18 @@ class PerUserProcessor(BaseUpdateProcessor):
 async def ensure_webhook(app: Application):
     """Если вебхук пропал или указывает не туда, ставим его заново."""
     expected = f"{BASE_URL}/{WEBHOOK_SECRET}"
-    try:
-        info = await app.bot.get_webhook_info()
-        if info.url != expected:
-            logging.warning(f"Вебхук был «{info.url}», ставлю заново")
-            await app.bot.set_webhook(url=expected, secret_token=WEBHOOK_SECRET)
-            logging.info("Вебхук восстановлен")
-    except Exception as e:
-        logging.warning(f"Проверка вебхука не удалась: {e}")
+    slow = dict(read_timeout=30, write_timeout=30, connect_timeout=30, pool_timeout=30)  # по умолчанию всего 5 секунд
+    for attempt in range(3):
+        try:
+            info = await app.bot.get_webhook_info(**slow)
+            if info.url != expected:
+                logging.warning(f"Вебхук был «{info.url}», ставлю заново")
+                await app.bot.set_webhook(url=expected, secret_token=WEBHOOK_SECRET, **slow)
+                logging.info("Вебхук восстановлен")
+            return
+        except Exception as e:
+            logging.warning(f"Проверка вебхука не удалась ({attempt + 1}/3): {e}")
+            await asyncio.sleep(10)
 
 async def keep_alive(app: Application):
     """Бесплатный Render усыпляет сервис через 15 минут без входящих запросов: пингуем свой публичный адрес."""
