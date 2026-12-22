@@ -927,7 +927,19 @@ class PerUserProcessor(BaseUpdateProcessor):
     async def initialize(self): pass
     async def shutdown(self): pass
 
-async def keep_alive():
+async def ensure_webhook(app: Application):
+    """Если вебхук пропал или указывает не туда, ставим его заново."""
+    expected = f"{BASE_URL}/{WEBHOOK_SECRET}"
+    try:
+        info = await app.bot.get_webhook_info()
+        if info.url != expected:
+            logging.warning(f"Вебхук был «{info.url}», ставлю заново")
+            await app.bot.set_webhook(url=expected, secret_token=WEBHOOK_SECRET)
+            logging.info("Вебхук восстановлен")
+    except Exception as e:
+        logging.warning(f"Проверка вебхука не удалась: {e}")
+
+async def keep_alive(app: Application):
     """Бесплатный Render усыпляет сервис через 15 минут без входящих запросов: пингуем свой публичный адрес."""
     await asyncio.sleep(60)
     while True:
@@ -936,7 +948,8 @@ async def keep_alive():
             logging.info(f"Пинг /health: {r.status_code}")
         except requests.RequestException as e:
             logging.warning(f"Пинг не прошёл: {e}")
-        await asyncio.sleep(600)
+        await ensure_webhook(app)
+        await asyncio.sleep(300)
 
 def add_health_route():
     """GET / и /health отвечают 200: для внешнего монитора (UptimeRobot) и самопинга."""
@@ -961,7 +974,7 @@ def add_health_route():
 
 async def post_init(app: Application):
     asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=32))
-    app.create_task(keep_alive())
+    app.bot_data["keep_alive"] = asyncio.create_task(keep_alive(app))  # ссылка, чтобы задачу не убрал сборщик мусора
 
 async def on_error(update, context: ContextTypes.DEFAULT_TYPE):
     logging.error("Ошибка обработчика", exc_info=context.error)
