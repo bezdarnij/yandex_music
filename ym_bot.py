@@ -53,7 +53,8 @@ WEBHOOK_SECRET = os.environ["WEBHOOK_SECRET"]
 BASE_URL = os.environ.get("RENDER_EXTERNAL_URL") or os.environ["WEBHOOK_BASE_URL"]
 PORT = int(os.environ.get("PORT", "10000"))
 
-KIND, PLAYLIST, NEWNAME, TITLE, CHOOSE, UPLOAD, ADD_ID, ADD_FILE = range(8)
+KIND, PLAYLIST, NEWNAME, TITLE, CHOOSE, UPLOAD, ADD_ID, ADD_FILE, ADD_BATCH = range(9)
+MAX_BATCH = 30
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
 UPLOAD_PROMPT = "Плейлист: {name}\nПришли mp3-файл (до 20 МБ)."
 MAX_PLAYLIST_BUTTONS = 40
@@ -1401,7 +1402,9 @@ async def got_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
     return UPLOAD
 
 ADD_PROMPT = ("Какой трек заменяем (оригинал с цензурой)? Напиши название, лучше с артистом, "
-              "и я найду его. Можно прислать и ссылку на трек или его ID.")
+              "и я найду его. Можно прислать ссылку на трек или его ID.\n\n"
+              "📦 Или пришли сразу несколько аудиофайлов (до 30): я сам определю по тегам и названию, "
+              "что это за трек, а тебе останется подтверждать.")
 
 def parse_track_id(text: str):
     m = re.search(r"track/(\d+)", text) or re.fullmatch(r"\s*(\d+)(?::\d+)?\s*", text)
@@ -1516,6 +1519,206 @@ async def got_add_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
                            "Потом запусти «без цензуры»: оригиналы в копии заменятся.", reply_markup=BACK_KEYBOARD)
     return ADD_ID
 
+# ---------- пачка файлов: бот угадывает трек, админ подтверждает ----------
+def norm_text(x: str) -> str:
+    x = re.sub(r"[\[(].*?[\])]", " ", (x or "").lower().replace("ё", "е"))
+    return re.sub(r"[^\w]+", " ", x).strip()
+
+def file_hints(data: bytes, name: str, tg_title=None, tg_artist=None):
+    """Название и артист: из тегов файла, затем из данных Telegram, затем из имени файла."""
+    import io
+    title = artist = None
+    try:
+        import mutagen
+        f = mutagen.File(io.BytesIO(data), easy=True)
+        if f is not None and f.tags:
+            title = (f.tags.get("title") or [None])[0]
+            artist = (f.tags.get("artist") or [None])[0]
+    except Exception:
+        pass
+    title, artist = title or tg_title, artist or tg_artist
+    if not title:
+        stem = re.sub(r"\.\w{2,4}$", "", name).replace("_", " ")
+        stem = re.sub(r"^\s*\d{1,3}[\s.\-)]+", "", stem)
+        if " - " in stem:
+            a, t = stem.split(" - ", 1)
+            artist, title = artist or a.strip(), t.strip()
+        else:
+            title = stem.strip()
+    return (title or "").strip(), (artist or "").strip()
+
+def rank_candidates(cands, title: str, artist: str):
+    from difflib import SequenceMatcher
+    def score(c):
+        t = SequenceMatcher(None, norm_text(title), norm_text(c["title"])).ratio()
+        if not artist:
+            return t
+        a = SequenceMatcher(None, norm_text(artist), norm_text(c["artist"])).ratio()
+        if norm_text(artist) and norm_text(artist) in norm_text(c["artist"]):
+            a = max(a, 0.9)
+        return 0.65 * t + 0.35 * a
+    return sorted(cands, key=score, reverse=True)
+
+def batch_search(token: str, title: str, artist: str):
+    query = f"{artist} {title}".strip()
+    found = search_any_tracks(token, query)
+    if not found and artist:
+        found = search_any_tracks(token, title)
+    return rank_candidates(found, title, artist)
+
+def review_text(cur: dict, left: int) -> str:
+    c = cur["cands"][cur["i"]] if cur["cands"] else None
+    head = f"Файл {cur['n']}/{cur['total']}: {cur['name']}\nПо файлу: {cur['artist'] or '?'} — {cur['title'] or '?'}"
+    if not c:
+        return head + "\n\nНичего не нашёл. Нажми «Свой запрос» или пропусти."
+    return (head + f"\n\nНашёл ({cur['i'] + 1}/{len(cur['cands'])}):\n{c['label']}\nID {c['id']}"
+            + "\n\nЭто он?" + (f"\nВ очереди ещё: {left}" if left else ""))
+
+def review_keyboard(cur: dict):
+    rows = []
+    if cur["cands"]:
+        rows.append([InlineKeyboardButton("✅ Подтвердить", callback_data="bt:ok")])
+        if len(cur["cands"]) > 1:
+            rows.append([InlineKeyboardButton("➡️ Другой вариант", callback_data="bt:next")])
+    rows.append([InlineKeyboardButton("🔍 Свой запрос", callback_data="bt:query"),
+                 InlineKeyboardButton("⏭ Пропустить", callback_data="bt:skip")])
+    rows.append([InlineKeyboardButton("⏹ Закончить", callback_data="bt:stop")])
+    return InlineKeyboardMarkup(rows)
+
+async def batch_add_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    ud = context.user_data
+    msg = update.message
+    if not is_admin(update):
+        await msg.reply_text("Это только для админов.", reply_markup=BACK_KEYBOARD)
+        return KIND
+    media = msg.audio or msg.document
+    queue = ud.setdefault("queue", [])
+    ud["kind"] = "addrepo"
+    if (media.file_size or 0) > MAX_UPLOAD_BYTES:
+        await msg.reply_text(f"«{getattr(media, 'file_name', None) or 'файл'}» больше 20 МБ, пропускаю.")
+        return ADD_BATCH
+    if len(queue) >= MAX_BATCH:
+        await msg.reply_text(f"Максимум {MAX_BATCH} файлов за раз.")
+        return ADD_BATCH
+    queue.append({"file_id": media.file_id, "name": getattr(media, "file_name", None) or "track.mp3",
+                  "tg_title": getattr(media, "title", None), "tg_artist": getattr(media, "performer", None)})
+    ud["total"] = ud.get("total", 0) + 1
+    if not ud.get("reviewing"):  # пока копим файлы, держим одно сообщение со счётчиком
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton(f"▶️ Разобрать ({len(queue)})", callback_data="bt:go")], [BACK_BUTTON]])
+        text = f"Принято файлов: {len(queue)}. Когда отправишь все, нажми «Разобрать»."
+        if "count_msg" in ud:
+            try:
+                await context.bot.edit_message_text(text, chat_id=msg.chat_id, message_id=ud["count_msg"], reply_markup=kb)
+                return ADD_BATCH
+            except Exception:
+                pass
+        ud["count_msg"] = (await msg.reply_text(text, reply_markup=kb)).message_id
+    return ADD_BATCH
+
+async def review_next(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    ud = context.user_data
+    chat = update.effective_chat
+    token = ym_token(update.effective_user.id)
+    while ud.get("queue"):
+        item = ud["queue"].pop(0)
+        ud["done_n"] = ud.get("done_n", 0) + 1
+        try:
+            tg_file = await context.bot.get_file(item["file_id"])
+            data = bytes(await tg_file.download_as_bytearray())
+            kind = sniff_audio(data)
+            if len(data) < 100000 or not kind:
+                raise ValueError("не аудиофайл")
+            title, artist = file_hints(data, item["name"], item["tg_title"], item["tg_artist"])
+            cands = await asyncio.to_thread(batch_search, token, title, artist)
+        except Exception as e:
+            logging.exception("batch item failed")
+            ud["skipped"] = ud.get("skipped", 0) + 1
+            await chat.send_message(f"«{item['name']}»: пропускаю ({e}).")
+            continue
+        ud["cur"] = {"data": data, "ext": kind[0], "name": item["name"], "title": title, "artist": artist,
+                     "cands": cands, "i": 0, "n": ud["done_n"], "total": ud["total"]}
+        ud["reviewing"] = True
+        await chat.send_message(review_text(ud["cur"], len(ud["queue"])), reply_markup=review_keyboard(ud["cur"]))
+        return
+    await finish_batch(update, context)
+
+async def finish_batch(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    ud = context.user_data
+    added, skipped = ud.get("added", 0), ud.get("skipped", 0)
+    for k in ("queue", "cur", "reviewing", "count_msg", "total", "done_n", "added", "skipped"):
+        ud.pop(k, None)
+    await update.effective_chat.send_message(
+        f"Готово: добавлено {added}, пропущено {skipped}.\nТеперь запусти «без цензуры»: оригиналы заменятся.",
+        reply_markup=menu_for(update))
+
+async def batch_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    ud = context.user_data
+    if not is_admin(update):
+        await query.answer("Только для админов.", show_alert=True)
+        return KIND
+    action = query.data.split(":", 1)[1]
+    await query.answer()
+    if action == "go":
+        if not ud.get("queue"):
+            await query.edit_message_text("Очередь пуста. Пришли файлы.", reply_markup=BACK_KEYBOARD)
+            return ADD_BATCH
+        await query.edit_message_text(f"Разбираю {len(ud['queue'])} файл(ов)...")
+        await review_next(update, context)
+        return ADD_BATCH if ud.get("reviewing") else ADD_ID
+    cur = ud.get("cur")
+    if not cur and action != "stop":
+        await query.edit_message_text("Этот вопрос уже неактуален.", reply_markup=BACK_KEYBOARD)
+        return ADD_BATCH
+    if action == "next":
+        cur["i"] = (cur["i"] + 1) % len(cur["cands"])
+        await query.edit_message_text(review_text(cur, len(ud["queue"])), reply_markup=review_keyboard(cur))
+    elif action == "query":
+        ud["await_query"] = True
+        await query.edit_message_text(review_text(cur, len(ud["queue"])) + "\n\nНапиши название трека, как искать:")
+    elif action == "skip":
+        ud["skipped"] = ud.get("skipped", 0) + 1
+        ud.pop("cur", None)
+        await query.edit_message_text(f"⏭ Пропущено: {cur['name']}")
+        await review_next(update, context)
+    elif action == "ok":
+        c = cur["cands"][cur["i"]]
+        await query.edit_message_text(f"Записываю: {c['label']}...")
+        try:
+            url = await asyncio.to_thread(add_track_to_repo, c["id"], cur["data"], cur["ext"], c["title"], c["artist"])
+            CENSOR_MAP[c["id"]] = url
+        except Exception as e:
+            logging.exception("batch add failed")
+            await query.edit_message_text(f"Не получилось записать: {e}\nМожно нажать «Подтвердить» ещё раз.",
+                                          reply_markup=review_keyboard(cur))
+            return ADD_BATCH
+        ud["added"] = ud.get("added", 0) + 1
+        ud.pop("cur", None)
+        await query.edit_message_text(f"✅ {c['label']}")
+        await review_next(update, context)
+    elif action == "stop":
+        await finish_batch(update, context)
+    return ADD_BATCH if ud.get("reviewing") else ADD_ID  # после конца пачки снова ждём название
+
+async def batch_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    ud = context.user_data
+    cur = ud.get("cur")
+    if not is_admin(update):
+        return KIND
+    if not cur:
+        await update.message.reply_text("Сначала нажми «Разобрать» или пришли ещё файлы.")
+        return ADD_BATCH
+    ud.pop("await_query", None)
+    query_text = update.message.text.strip()
+    try:
+        found = await asyncio.to_thread(search_any_tracks, ym_token(update.effective_user.id), query_text)
+    except Exception as e:
+        await update.message.reply_text(f"Поиск не удался: {e}")
+        return ADD_BATCH
+    cur["cands"], cur["i"] = rank_candidates(found, query_text, ""), 0
+    await update.message.reply_text(review_text(cur, len(ud["queue"])), reply_markup=review_keyboard(cur))
+    return ADD_BATCH
+
 async def add_file_hint(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("Жду аудиофайл (до 20 МБ) или название другого трека.", reply_markup=BACK_KEYBOARD)
     return ADD_FILE
@@ -1548,7 +1751,12 @@ def main():
             NEWNAME: [MessageHandler(filters.TEXT & ~filters.COMMAND, got_newname)],
             TITLE: [MessageHandler(filters.TEXT & ~filters.COMMAND, got_title)],
             CHOOSE: [CallbackQueryHandler(got_choice, pattern=r"^c:\d+$"), MessageHandler(filters.TEXT & ~filters.COMMAND, got_title)],
-            ADD_ID: [CallbackQueryHandler(got_add_choice, pattern=r"^addc:\d+$"), MessageHandler(filters.TEXT & ~filters.COMMAND, got_add_id)],
+            ADD_ID: [CallbackQueryHandler(got_add_choice, pattern=r"^addc:\d+$"),
+                     MessageHandler(filters.AUDIO | filters.Document.AUDIO, batch_add_file),
+                     MessageHandler(filters.TEXT & ~filters.COMMAND, got_add_id)],
+            ADD_BATCH: [CallbackQueryHandler(batch_button, pattern=r"^bt:(go|ok|next|skip|query|stop)$"),
+                        MessageHandler(filters.AUDIO | filters.Document.AUDIO, batch_add_file),
+                        MessageHandler(filters.TEXT & ~filters.COMMAND, batch_text)],
             ADD_FILE: [CallbackQueryHandler(got_add_choice, pattern=r"^addc:\d+$"),
                        MessageHandler(filters.AUDIO | filters.Document.AUDIO, got_add_file),
                        MessageHandler(filters.TEXT & ~filters.COMMAND, got_add_id),
