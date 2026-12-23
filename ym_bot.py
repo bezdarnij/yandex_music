@@ -1391,8 +1391,7 @@ async def got_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
         
     status = await msg.reply_text(f"Загружаю «{name}»...")
     try:
-        tg_file = await media.get_file()
-        data = bytes(await tg_file.download_as_bytearray())
+        data = await tg_download(context.bot, media.file_id)
         await asyncio.to_thread(upload_mp3, ym_token(update.effective_user.id), ud["playlist_kind"], name, data)
         text = f"✅ Загружено: {name}\nМожешь прислать следующий файл."
     except Exception as e:
@@ -1410,6 +1409,20 @@ def parse_track_id(text: str):
     m = re.search(r"track/(\d+)", text) or re.fullmatch(r"\s*(\d+)(?::\d+)?\s*", text)
     return m.group(1) if m else None
 
+async def tg_download(bot, file_id: str) -> bytes:
+    """Скачивает файл из Telegram: с Render ответы иногда идут дольше 5 секунд, поэтому большие тайм-ауты и повторы."""
+    slow = dict(read_timeout=60, write_timeout=60, connect_timeout=30, pool_timeout=30)
+    last = None
+    for attempt in range(4):
+        try:
+            tg_file = await bot.get_file(file_id, **slow)
+            return bytes(await tg_file.download_as_bytearray(**slow))
+        except Exception as e:
+            last = e
+            logging.warning(f"Скачивание из Telegram не удалось ({attempt + 1}/4): {type(e).__name__}")
+            await asyncio.sleep(3 * (attempt + 1))
+    raise RuntimeError(f"Telegram не отдал файл ({type(last).__name__})")
+
 def lookup_track(token: str, track_id: str):
     res = get_client(token).tracks([track_id])
     if not res:
@@ -1418,6 +1431,24 @@ def lookup_track(token: str, track_id: str):
 
 def is_admin(update) -> bool:
     return OWN_REPO_ON and update.effective_user.id in OWNER_IDS
+
+def source_of(track_id: str):
+    """Где уже лежит замена: «твой репозиторий» или имя чужого репозитория; None, если замены нет."""
+    url = CENSOR_MAP.get(str(track_id))
+    if not url:
+        return None
+    if url.startswith(OWN_API):
+        return "в твоём репозитории"
+    m = re.search(r"githubusercontent\.com/([^/]+/[^/]+)/", url)
+    return f"в базе ({m.group(1)})" if m else "в базе"
+
+def exists_note(track_id: str) -> str:
+    src = source_of(track_id)
+    if not src:
+        return ""
+    if src == "в твоём репозитории":
+        return "\n\n⚠️ Замена для него уже есть в твоём репозитории. Добавить файл, чтобы заменить её?"
+    return f"\n\n⚠️ Замена для него уже есть {src}. Добавить свой файл, чтобы он был в приоритете?"
 
 def search_any_tracks(token: str, query: str):
     """Поиск без фильтра по доступности: заменяют как раз заблокированные и цензурные треки."""
@@ -1430,13 +1461,15 @@ def search_any_tracks(token: str, query: str):
             label += f" · {t.albums[0].title}"
         if t.available is False:
             label = "🚫 " + label
+        if source_of(str(t.id)):
+            label += " 📦"
         found.append({"id": str(t.id), "title": t.title or "Без названия", "artist": names(t.artists), "label": label})
     return found
 
 async def ask_for_file(send, ud, track_id: str, title: str, artist: str):
     ud.update(kind="addrepo", add_id=track_id, add_title=title, add_artist=artist)
-    note = "\nЗамена для него уже есть в базе: твой файл будет в приоритете." if track_id in CENSOR_MAP else ""
-    await send(f"{artist} — {title} (ID {track_id}){note}\nПришли аудиофайл (mp3, m4a, flac или ogg, до 20 МБ).",
+    await send(f"{artist} — {title} (ID {track_id}){exists_note(track_id)}\n\n"
+               "Пришли аудиофайл (mp3, m4a, flac или ogg, до 20 МБ). Если добавлять не нужно, вернись в меню.",
                reply_markup=BACK_KEYBOARD)
 
 async def got_add_id(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1473,7 +1506,7 @@ async def got_add_id(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ud["add_cands"] = found
     rows = [[InlineKeyboardButton(c["label"][:60], callback_data=f"addc:{i}")] for i, c in enumerate(found)]
     rows.append([BACK_BUTTON])
-    await msg.reply_text("Выбери трек (🚫 значит, что он недоступен):", reply_markup=InlineKeyboardMarkup(rows))
+    await msg.reply_text("Выбери трек (🚫 недоступен, 📦 замена уже есть в базе):", reply_markup=InlineKeyboardMarkup(rows))
     return ADD_ID
 
 async def got_add_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1501,7 +1534,7 @@ async def got_add_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return ADD_FILE
     status = await msg.reply_text("Проверяю и загружаю в репозиторий...")
     try:
-        data = bytes(await (await media.get_file()).download_as_bytearray())
+        data = await tg_download(context.bot, media.file_id)
         kind = sniff_audio(data)
         if len(data) < 100000 or not kind:
             await status.edit_text("Это не похоже на аудиофайл (mp3, m4a, flac, ogg). Пришли другой.", reply_markup=BACK_KEYBOARD)
@@ -1571,13 +1604,15 @@ def review_text(cur: dict, left: int) -> str:
     head = f"Файл {cur['n']}/{cur['total']}: {cur['name']}\nПо файлу: {cur['artist'] or '?'} — {cur['title'] or '?'}"
     if not c:
         return head + "\n\nНичего не нашёл. Нажми «Свой запрос» или пропусти."
+    note = exists_note(c["id"])
     return (head + f"\n\nНашёл ({cur['i'] + 1}/{len(cur['cands'])}):\n{c['label']}\nID {c['id']}"
-            + "\n\nЭто он?" + (f"\nВ очереди ещё: {left}" if left else ""))
+            + (note or "\n\nЭто он?") + (f"\n\nВ очереди ещё: {left}" if left else ""))
 
 def review_keyboard(cur: dict):
     rows = []
     if cur["cands"]:
-        rows.append([InlineKeyboardButton("✅ Подтвердить", callback_data="bt:ok")])
+        exists = bool(source_of(cur["cands"][cur["i"]]["id"]))
+        rows.append([InlineKeyboardButton("✅ Да, заменить" if exists else "✅ Подтвердить", callback_data="bt:ok")])
         if len(cur["cands"]) > 1:
             rows.append([InlineKeyboardButton("➡️ Другой вариант", callback_data="bt:next")])
     rows.append([InlineKeyboardButton("🔍 Свой запрос", callback_data="bt:query"),
@@ -1623,17 +1658,16 @@ async def review_next(update: Update, context: ContextTypes.DEFAULT_TYPE):
         item = ud["queue"].pop(0)
         ud["done_n"] = ud.get("done_n", 0) + 1
         try:
-            tg_file = await context.bot.get_file(item["file_id"])
-            data = bytes(await tg_file.download_as_bytearray())
+            data = await tg_download(context.bot, item["file_id"])
             kind = sniff_audio(data)
             if len(data) < 100000 or not kind:
                 raise ValueError("не аудиофайл")
             title, artist = file_hints(data, item["name"], item["tg_title"], item["tg_artist"])
             cands = await asyncio.to_thread(batch_search, token, title, artist)
         except Exception as e:
-            logging.exception("batch item failed")
+            logging.warning(f"Файл пачки не обработан: {e}")
             ud["skipped"] = ud.get("skipped", 0) + 1
-            await chat.send_message(f"«{item['name']}»: пропускаю ({e}).")
+            await chat.send_message(f"«{item['name']}»: пропускаю ({e}). Можно прислать этот файл ещё раз.")
             continue
         ud["cur"] = {"data": data, "ext": kind[0], "name": item["name"], "title": title, "artist": artist,
                      "cands": cands, "i": 0, "n": ud["done_n"], "total": ud["total"]}
@@ -1740,6 +1774,7 @@ def main():
     threading.Thread(target=load_censor_map, daemon=True).start()  # не задерживаем запуск бота
     add_health_route()
     app = (Application.builder().token(BOT_TOKEN)
+           .read_timeout(30).write_timeout(30).connect_timeout(30).pool_timeout(30)  # по умолчанию 5 секунд
            .concurrent_updates(PerUserProcessor()).post_init(post_init).build())
     app.add_handler(TypeHandler(Update, gate), group=-1)
     app.add_error_handler(on_error)
