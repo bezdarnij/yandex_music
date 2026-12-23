@@ -53,16 +53,24 @@ WEBHOOK_SECRET = os.environ["WEBHOOK_SECRET"]
 BASE_URL = os.environ.get("RENDER_EXTERNAL_URL") or os.environ["WEBHOOK_BASE_URL"]
 PORT = int(os.environ.get("PORT", "10000"))
 
-KIND, PLAYLIST, NEWNAME, TITLE, CHOOSE, UPLOAD = range(6)
+KIND, PLAYLIST, NEWNAME, TITLE, CHOOSE, UPLOAD, ADD_ID, ADD_FILE = range(8)
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
 UPLOAD_PROMPT = "Плейлист: {name}\nПришли mp3-файл (до 20 МБ)."
 MAX_PLAYLIST_BUTTONS = 40
 MAX_RESULTS = 8
 LIKED_KIND = "3"  # служебный плейлист «Мне нравится»
-KIND_PATTERN = "^kind:(track|album|copy|uncensor|upload)$"
+KIND_PATTERN = "^kind:(track|album|copy|uncensor|upload|addrepo)$"
 
 BACK_BUTTON = InlineKeyboardButton("⬅️ В главное меню", callback_data="menu")
 BACK_KEYBOARD = InlineKeyboardMarkup([[BACK_BUTTON]])
+def menu_for(update):
+    """Главное меню; админам с настроенным репозиторием добавляется кнопка пополнения базы."""
+    user = update.effective_user
+    if OWN_REPO_ON and user and user.id in OWNER_IDS:
+        return InlineKeyboardMarkup(list(KIND_KEYBOARD.inline_keyboard) +
+                                    [[InlineKeyboardButton("🛠 Добавить замену в базу", callback_data="kind:addrepo")]])
+    return KIND_KEYBOARD
+
 KIND_KEYBOARD = InlineKeyboardMarkup([
     [InlineKeyboardButton("Сингл", callback_data="kind:track"),
      InlineKeyboardButton("Альбом", callback_data="kind:album")],
@@ -75,10 +83,105 @@ KIND_KEYBOARD = InlineKeyboardMarkup([
 CENSOR_MAP = {}
 CENSOR_READY = threading.Event()
 
+# ========== СВОЙ РЕПОЗИТОРИЙ ЗАМЕН (для админов) ==========
+GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN")
+GITHUB_REPO = os.environ.get("GITHUB_REPO")  # например: login/ym-uncensor-tracks
+GITHUB_BRANCH = os.environ.get("GITHUB_BRANCH", "main")
+OWN_REPO_ON = bool(GITHUB_TOKEN and GITHUB_REPO)
+OWN_API = f"https://api.github.com/repos/{GITHUB_REPO}/contents/" if OWN_REPO_ON else "\0"
+INDEX_LOCK = threading.Lock()
+
+def gh_headers(raw: bool = False) -> dict:
+    return {
+        "Authorization": f"Bearer {GITHUB_TOKEN}",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "Accept": "application/vnd.github.raw+json" if raw else "application/vnd.github+json",
+    }
+
+def own_url(path: str) -> str:
+    return f"{OWN_API}{path}?ref={GITHUB_BRANCH}"
+
+def gh_get(path: str):
+    r = requests.get(own_url(path), headers=gh_headers(), timeout=30)
+    if r.status_code == 404:
+        return None
+    r.raise_for_status()
+    return r.json()
+
+def gh_put(path: str, content: bytes, message: str, sha=None):
+    import base64
+    body = {"message": message, "content": base64.b64encode(content).decode(), "branch": GITHUB_BRANCH}
+    if sha:
+        body["sha"] = sha
+    return requests.put(OWN_API + path, json=body, headers=gh_headers(), timeout=120)
+
+def load_own_index():
+    """Возвращает (индекс, sha файла). Если индекса ещё нет, пустой."""
+    import base64
+    j = gh_get("index.json")
+    if j is None:
+        return {"version": 1, "tracks": {}}, None
+    if j.get("content"):
+        raw = base64.b64decode(j["content"])
+    else:  # большой файл
+        raw = requests.get(own_url("index.json"), headers=gh_headers(raw=True), timeout=60).content
+    data = json.loads(raw.decode("utf-8"))
+    data.setdefault("tracks", {})
+    return data, j["sha"]
+
+def sniff_audio(data: bytes):
+    """(расширение, MIME) по сигнатуре файла или None, если это не аудио."""
+    if data.startswith((b"ID3", b"\xff\xfb", b"\xff\xfa", b"\xff\xf3", b"\xff\xf2")):
+        return ".mp3", "audio/mpeg"
+    if data.startswith(b"fLaC"):
+        return ".flac", "audio/flac"
+    if data.startswith(b"OggS"):
+        return ".ogg", "audio/ogg"
+    if data[4:8] == b"ftyp":
+        return ".m4a", "audio/mp4"
+    return None
+
+def add_track_to_repo(track_id: str, data: bytes, ext: str, title: str, artist: str) -> str:
+    """Кладёт файл в tracks/ и дописывает index.json. Возвращает адрес для скачивания."""
+    from datetime import date
+    path = f"tracks/{track_id}{ext}"
+    with INDEX_LOCK:
+        cur = gh_get(path)
+        r = gh_put(path, data, f"Добавлен {track_id}: {artist} — {title}", cur["sha"] if cur else None)
+        r.raise_for_status()
+        for attempt in range(4):
+            idx, sha = load_own_index()
+            old = (idx["tracks"].get(track_id) or {}).get("file")
+            idx["tracks"][track_id] = {"file": path, "title": title, "artist": artist, "added": date.today().isoformat()}
+            body = json.dumps(idx, ensure_ascii=False, indent=1).encode("utf-8")
+            r = gh_put("index.json", body, f"Индекс: {track_id}", sha)
+            if r.ok:
+                break
+            if r.status_code not in (409, 422) or attempt == 3:  # кто-то правил индекс параллельно
+                r.raise_for_status()
+            time.sleep(2)
+        if old and old != path:  # расширение сменилось: старый файл убираем
+            try:
+                prev = gh_get(old)
+                if prev:
+                    requests.delete(OWN_API + old, json={"message": f"Удалён старый файл {old}", "sha": prev["sha"],
+                                                         "branch": GITHUB_BRANCH}, headers=gh_headers(), timeout=30)
+            except Exception as e:
+                logging.warning(f"Старый файл {old} не удалён: {e}")
+    return own_url(path)
+
 def load_censor_map():
     """Загружает базу замен. Формирует прямые URL для скачивания файлов с GitHub."""
     global CENSOR_MAP
     new_map = {}
+    if OWN_REPO_ON:  # свой репозиторий читаем первым: его замены в приоритете
+        try:
+            idx, _ = load_own_index()
+            for tid, meta in idx["tracks"].items():
+                new_map[str(tid)] = own_url(meta["file"])
+            logging.info(f"Из своего репозитория: {len(idx['tracks'])} замен")
+        except Exception as e:
+            logging.error(f"Свой репозиторий не прочитан: {e}")
     # первый список ссылается на репозитории FkCensorData_01 ... _23
     for url in (
         "https://raw.githubusercontent.com/fcensor-data/FkCensorData/main/list_v2.json",
@@ -352,7 +455,8 @@ def download_audio(url: str):
         try:
             deadline = time.monotonic() + 120
             chunks = []
-            with requests.get(url, timeout=30, stream=True) as r:
+            with requests.get(url, timeout=30, stream=True,
+                              headers=gh_headers(raw=True) if url.startswith(OWN_API) else None) as r:
                 r.raise_for_status()
                 for chunk in r.iter_content(65536):
                     if time.monotonic() > deadline:
@@ -366,15 +470,10 @@ def download_audio(url: str):
             time.sleep(2)
     if len(data) < 100000:
         raise ValueError(f"Файл слишком маленький ({len(data)} байт)")
-    if data.startswith((b"ID3", b"\xff\xfb", b"\xff\xfa", b"\xff\xf3", b"\xff\xf2")):
-        return data, ".mp3", "audio/mpeg"
-    if data.startswith(b"fLaC"):
-        return data, ".flac", "audio/flac"
-    if data.startswith(b"OggS"):
-        return data, ".ogg", "audio/ogg"
-    if data[4:8] == b"ftyp":
-        return data, ".m4a", "audio/mp4"
-    raise ValueError("Это не аудиофайл")
+    kind = sniff_audio(data)
+    if not kind:
+        raise ValueError("Это не аудиофайл")
+    return data, kind[0], kind[1]
 
 def rollback(client: Client, playlist, baseline, stop=None):
     """Убирает только то, чего не было до первого запуска. Соседние треки удаляет разом."""
@@ -904,7 +1003,7 @@ async def gate(update: Update, context: ContextTypes.DEFAULT_TYPE):
         forget_user(user.id)
         USER_TOKENS[user.id], CLIENTS[token] = token, client
         context.user_data.clear()
-        await chat.send_message("✅ Вход выполнен. Что делаем?", reply_markup=KIND_KEYBOARD)
+        await chat.send_message("✅ Вход выполнен. Что делаем?", reply_markup=menu_for(update))
         raise ApplicationHandlerStop
 
     if user.id not in USER_TOKENS:
@@ -1000,14 +1099,14 @@ def playlist_rows(playlists: dict, prefix: str, exclude=None):
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.clear()
-    await update.message.reply_text("Что делаем?", reply_markup=KIND_KEYBOARD)
+    await update.message.reply_text("Что делаем?", reply_markup=menu_for(update))
     return KIND
 
 async def to_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
     context.user_data.clear()
-    await query.edit_message_text("Что делаем?", reply_markup=KIND_KEYBOARD)
+    await query.edit_message_text("Что делаем?", reply_markup=menu_for(update))
     return KIND
 
 async def got_kind(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1020,6 +1119,12 @@ async def got_kind(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ud = context.user_data
     ud.clear()
     ud["kind"] = kind
+    if kind == "addrepo":
+        if not OWN_REPO_ON or update.effective_user.id not in OWNER_IDS:
+            await query.edit_message_text("Это только для админов, и в окружении нужны GITHUB_TOKEN и GITHUB_REPO.", reply_markup=BACK_KEYBOARD)
+            return KIND
+        await query.edit_message_text(ADD_PROMPT, reply_markup=BACK_KEYBOARD)
+        return ADD_ID
     try:
         # в «Мне нравится» mp3 не загружаем
         playlists = await asyncio.to_thread(list_playlists, ym_token(update.effective_user.id), kind != "upload")
@@ -1070,7 +1175,7 @@ async def do_copy(update: Update, context: ContextTypes.DEFAULT_TYPE, msg, dst_k
         logging.exception("copy failed")
         result = f"Ошибка: {e}"
     await safe_edit(msg, result)
-    await update.effective_chat.send_message("Что дальше?", reply_markup=KIND_KEYBOARD)
+    await update.effective_chat.send_message("Что дальше?", reply_markup=menu_for(update))
     return KIND
 
 JOBS = {}  # user_id -> состояние последней сборки
@@ -1130,7 +1235,7 @@ async def run_uncensor(update: Update, msg, job: dict):
         job["running"] = False
     await edit(result, retry_keyboard(job["state"]) if retry else None)
     if not retry:
-        await update.effective_chat.send_message("Что дальше?", reply_markup=KIND_KEYBOARD)
+        await update.effective_chat.send_message("Что дальше?", reply_markup=menu_for(update))
 
 async def start_uncensor(update: Update, context: ContextTypes.DEFAULT_TYPE, msg, src_kind, state):
     user_id = update.effective_user.id
@@ -1265,7 +1370,7 @@ async def got_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
         logging.exception("job failed")
         result = f"Ошибка: {e}"
     await safe_edit(query.message, result)
-    await update.effective_chat.send_message("Что дальше?", reply_markup=KIND_KEYBOARD)
+    await update.effective_chat.send_message("Что дальше?", reply_markup=menu_for(update))
     return KIND
 
 async def got_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1295,6 +1400,126 @@ async def got_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await status.edit_text(text, reply_markup=BACK_KEYBOARD)
     return UPLOAD
 
+ADD_PROMPT = ("Какой трек заменяем (оригинал с цензурой)? Напиши название, лучше с артистом, "
+              "и я найду его. Можно прислать и ссылку на трек или его ID.")
+
+def parse_track_id(text: str):
+    m = re.search(r"track/(\d+)", text) or re.fullmatch(r"\s*(\d+)(?::\d+)?\s*", text)
+    return m.group(1) if m else None
+
+def lookup_track(token: str, track_id: str):
+    res = get_client(token).tracks([track_id])
+    if not res:
+        return None
+    return res[0].title or "Без названия", names(res[0].artists)
+
+def is_admin(update) -> bool:
+    return OWN_REPO_ON and update.effective_user.id in OWNER_IDS
+
+def search_any_tracks(token: str, query: str):
+    """Поиск без фильтра по доступности: заменяют как раз заблокированные и цензурные треки."""
+    res = get_client(token).search(query, type_="track")
+    tracks = res.tracks.results if res and res.tracks and res.tracks.results else []
+    found = []
+    for t in tracks[:MAX_RESULTS]:
+        label = f"{names(t.artists)} — {t.title}"
+        if t.albums and t.albums[0].title and t.albums[0].title != t.title:
+            label += f" · {t.albums[0].title}"
+        if t.available is False:
+            label = "🚫 " + label
+        found.append({"id": str(t.id), "title": t.title or "Без названия", "artist": names(t.artists), "label": label})
+    return found
+
+async def ask_for_file(send, ud, track_id: str, title: str, artist: str):
+    ud.update(kind="addrepo", add_id=track_id, add_title=title, add_artist=artist)
+    note = "\nЗамена для него уже есть в базе: твой файл будет в приоритете." if track_id in CENSOR_MAP else ""
+    await send(f"{artist} — {title} (ID {track_id}){note}\nПришли аудиофайл (mp3, m4a, flac или ogg, до 20 МБ).",
+               reply_markup=BACK_KEYBOARD)
+
+async def got_add_id(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    ud = context.user_data
+    msg = update.message
+    if not is_admin(update):
+        await msg.reply_text("Это только для админов.", reply_markup=BACK_KEYBOARD)
+        return KIND
+    text = (msg.text or "").strip()
+    token = ym_token(update.effective_user.id)
+    track_id = parse_track_id(text)
+    if track_id:  # ссылка или ID
+        try:
+            info = await asyncio.to_thread(lookup_track, token, track_id)
+        except Exception as e:
+            logging.exception("lookup failed")
+            await msg.reply_text(f"Не получилось найти трек: {e}", reply_markup=BACK_KEYBOARD)
+            return ADD_ID
+        if not info:
+            await msg.reply_text("Трека с таким ID нет в Яндекс.Музыке.", reply_markup=BACK_KEYBOARD)
+            return ADD_ID
+        await ask_for_file(msg.reply_text, ud, track_id, info[0], info[1])
+        return ADD_FILE
+    # обычный текст: ищем по названию
+    try:
+        found = await asyncio.to_thread(search_any_tracks, token, text)
+    except Exception as e:
+        logging.exception("search failed")
+        await msg.reply_text(f"Поиск не удался: {e}", reply_markup=BACK_KEYBOARD)
+        return ADD_ID
+    if not found:
+        await msg.reply_text("Ничего не нашёл. Попробуй написать иначе или пришли ссылку на трек.", reply_markup=BACK_KEYBOARD)
+        return ADD_ID
+    ud["add_cands"] = found
+    rows = [[InlineKeyboardButton(c["label"][:60], callback_data=f"addc:{i}")] for i, c in enumerate(found)]
+    rows.append([BACK_BUTTON])
+    await msg.reply_text("Выбери трек (🚫 значит, что он недоступен):", reply_markup=InlineKeyboardMarkup(rows))
+    return ADD_ID
+
+async def got_add_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    ud = context.user_data
+    cands = ud.get("add_cands")
+    idx = int(query.data.split(":", 1)[1])
+    if not is_admin(update) or not cands or idx >= len(cands):
+        await query.edit_message_text("Список устарел. Напиши название трека ещё раз.", reply_markup=BACK_KEYBOARD)
+        return ADD_ID
+    c = cands[idx]
+    await ask_for_file(query.edit_message_text, ud, c["id"], c["title"], c["artist"])
+    return ADD_FILE
+
+async def got_add_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    ud = context.user_data
+    msg = update.message
+    if not is_admin(update) or "add_id" not in ud:
+        await msg.reply_text("Диалог сбросился. Начни с главного меню.", reply_markup=BACK_KEYBOARD)
+        return KIND
+    media = msg.audio or msg.document
+    if (media.file_size or 0) > MAX_UPLOAD_BYTES:
+        await msg.reply_text("Файл больше 20 МБ: Telegram не даёт боту его скачать.", reply_markup=BACK_KEYBOARD)
+        return ADD_FILE
+    status = await msg.reply_text("Проверяю и загружаю в репозиторий...")
+    try:
+        data = bytes(await (await media.get_file()).download_as_bytearray())
+        kind = sniff_audio(data)
+        if len(data) < 100000 or not kind:
+            await status.edit_text("Это не похоже на аудиофайл (mp3, m4a, flac, ogg). Пришли другой.", reply_markup=BACK_KEYBOARD)
+            return ADD_FILE
+        track_id, title, artist = ud["add_id"], ud["add_title"], ud["add_artist"]
+        url = await asyncio.to_thread(add_track_to_repo, track_id, data, kind[0], title, artist)
+        CENSOR_MAP[track_id] = url  # работает сразу, без перезапуска
+    except Exception as e:
+        logging.exception("add to repo failed")
+        await status.edit_text(f"Не получилось записать в репозиторий: {e}\nМожно прислать файл ещё раз.", reply_markup=BACK_KEYBOARD)
+        return ADD_FILE
+    for key in ("add_id", "add_title", "add_artist"):
+        ud.pop(key, None)
+    await status.edit_text(f"✅ В базе: {artist} — {title}\nНапиши название следующего трека. "
+                           "Потом запусти «без цензуры»: оригиналы в копии заменятся.", reply_markup=BACK_KEYBOARD)
+    return ADD_ID
+
+async def add_file_hint(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text("Жду аудиофайл (до 20 МБ) или название другого трека.", reply_markup=BACK_KEYBOARD)
+    return ADD_FILE
+
 async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     job = JOBS.get(update.effective_user.id)
     if job:
@@ -1306,7 +1531,7 @@ async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def stale(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.callback_query:
         await update.callback_query.answer("Эта кнопка устарела")
-    await update.effective_chat.send_message("Выбери действие:", reply_markup=KIND_KEYBOARD)
+    await update.effective_chat.send_message("Выбери действие:", reply_markup=menu_for(update))
 
 def main():
     threading.Thread(target=load_censor_map, daemon=True).start()  # не задерживаем запуск бота
@@ -1323,6 +1548,11 @@ def main():
             NEWNAME: [MessageHandler(filters.TEXT & ~filters.COMMAND, got_newname)],
             TITLE: [MessageHandler(filters.TEXT & ~filters.COMMAND, got_title)],
             CHOOSE: [CallbackQueryHandler(got_choice, pattern=r"^c:\d+$"), MessageHandler(filters.TEXT & ~filters.COMMAND, got_title)],
+            ADD_ID: [CallbackQueryHandler(got_add_choice, pattern=r"^addc:\d+$"), MessageHandler(filters.TEXT & ~filters.COMMAND, got_add_id)],
+            ADD_FILE: [CallbackQueryHandler(got_add_choice, pattern=r"^addc:\d+$"),
+                       MessageHandler(filters.AUDIO | filters.Document.AUDIO, got_add_file),
+                       MessageHandler(filters.TEXT & ~filters.COMMAND, got_add_id),
+                       MessageHandler(~filters.COMMAND, add_file_hint)],
             UPLOAD: [MessageHandler(filters.AUDIO | filters.Document.AUDIO, got_file), MessageHandler(~filters.COMMAND, send_file_hint)],
         },
         fallbacks=[CallbackQueryHandler(to_menu, pattern="^menu$"), CommandHandler("cancel", cancel), CommandHandler("start", start)],
