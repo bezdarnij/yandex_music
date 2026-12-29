@@ -647,7 +647,10 @@ def add_cover(data: bytes, ext: str, track, title: str, artist: str) -> bytes:
         from mutagen.id3 import APIC, ID3, ID3NoHeaderError, TIT2, TPE1
         from mutagen.mp4 import MP4, MP4Cover
 
-        cover = track.download_cover_bytes("400x400")
+        try:
+            cover = track.download_cover_bytes("400x400")
+        except Exception:  # у самого трека нет обложки: берём обложку альбома
+            cover = track.albums[0].download_cover_bytes("400x400")
         png = cover.startswith(b"\x89PNG")
         mime = "image/png" if png else "image/jpeg"
         buf = io.BytesIO(data)
@@ -684,6 +687,7 @@ def add_cover(data: bytes, ext: str, track, title: str, artist: str) -> bytes:
             audio.save(buf)
         else:
             return data
+        logging.info(f"Обложка вшита: «{title}», {len(cover) // 1024} КБ, {ext}")
         return buf.getvalue()
     except Exception as e:
         logging.warning(f"Обложку для «{title}» добавить не удалось: {e}")
@@ -734,6 +738,7 @@ def uncensor_job(token: str, src_kind, state: dict, stop, progress=None) -> str:
 
     original = replaced = already = skipped = 0
     problems = []
+    no_cover = []  # треки, в которые не удалось вшить обложку
 
     late = set()  # загрузки, не появившиеся вовремя
     uploaded = {}  # id оригинала -> id замены в плейлисте
@@ -798,7 +803,10 @@ def uncensor_job(token: str, src_kind, state: dict, stop, progress=None) -> str:
                     continue
                 logging.info(f"Трек {i}/{len(shorts)}: скачиваю {track_id}")
                 data, ext, mime = fetch(track_id)
-                data = add_cover(data, ext, track, title, artist)
+                covered = add_cover(data, ext, track, title, artist)
+                if covered is data:  # add_cover вернул файл как был: обложки нет
+                    no_cover.append(title)
+                data = covered
                 if stop.is_set():
                     break
                 flush()  # всё, что стоит раньше по порядку
@@ -899,6 +907,8 @@ def uncensor_job(token: str, src_kind, state: dict, stop, progress=None) -> str:
     if skipped:
         text += f"\n⚠️ Недоступны и без замены: {skipped}"
         text += "".join(f"\n• {track_name(sh)}" for sh in skipped_shorts[:25])
+    if no_cover:
+        text += f"\n🖼 Без обложки Яндекса: {len(no_cover)} (" + ", ".join(no_cover[:5]) + ("…" if len(no_cover) > 5 else "") + ")"
     if problems: text += "\n❗ Проблемы:\n" + "\n".join(problems[:30]) + (f"\n…и ещё {len(problems) - 30}" if len(problems) > 30 else "")
     return text
 
