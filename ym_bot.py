@@ -152,8 +152,13 @@ def add_track_to_repo(track_id: str, data: bytes, ext: str, title: str, artist: 
         r.raise_for_status()
         for attempt in range(4):
             idx, sha = load_own_index()
-            old = (idx["tracks"].get(track_id) or {}).get("file")
-            idx["tracks"][track_id] = {"file": path, "title": title, "artist": artist, "added": date.today().isoformat()}
+            prev = idx["tracks"].get(track_id) or {}
+            old = prev.get("file")
+            today = date.today().isoformat()
+            entry = {"file": path, "title": title, "artist": artist, "added": prev.get("added") or today}
+            if prev:  # трек уже был: запись правим, дату первого добавления сохраняем
+                entry["updated"] = today
+            idx["tracks"][track_id] = entry
             body = json.dumps(idx, ensure_ascii=False, indent=1).encode("utf-8")
             r = gh_put("index.json", body, f"Индекс: {track_id}", sha)
             if r.ok:
@@ -1821,6 +1826,10 @@ def bulk_keyboard(items):
             label = f"{i + 1}{'☑️' if it['inc'] else '⬜'}"
         btns.append(InlineKeyboardButton(label, callback_data=f"bk:open:{i}"))
     rows = [btns[k:k + 5] for k in range(0, len(btns), 5)]
+    selectable = [it for it in items if it["cands"] and not it.get("done")]
+    if selectable:
+        all_on = all(it["inc"] for it in selectable)
+        rows.append([InlineKeyboardButton("⬜ Снять все" if all_on else "☑️ Выбрать все", callback_data="bk:sel")])
     k = sum(1 for it in items if it["inc"] and it["cands"] and not it.get("done"))
     if k:
         rows.append([InlineKeyboardButton(f"✅ Добавить выбранные ({k})", callback_data="bk:all")])
@@ -1959,6 +1968,12 @@ async def bulk_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif action == "q":
         ud["await_q"] = idx
         await msg.edit_text(f"Файл {idx + 1}: {items[idx]['name']}\n\nНапиши название трека, как его искать:")
+    elif action == "sel":
+        selectable = [it for it in items if it["cands"] and not it.get("done")]
+        turn_on = not all(it["inc"] for it in selectable)
+        for it in selectable:
+            it["inc"] = turn_on
+        await msg.edit_text(bulk_text(items), reply_markup=bulk_keyboard(items))
     elif action == "back":
         ud.pop("await_q", None)
         await msg.edit_text(bulk_text(items), reply_markup=bulk_keyboard(items))
