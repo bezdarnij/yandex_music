@@ -126,8 +126,18 @@ def load_own_index():
         raw = base64.b64decode(j["content"])
     else:  # большой файл
         raw = requests.get(own_url("index.json"), headers=gh_headers(raw=True), timeout=60).content
-    data = json.loads(raw.decode("utf-8"))
-    data.setdefault("tracks", {})
+    text = raw.decode("utf-8-sig").strip()
+    if not text:  # файл создан пустым (например, через сайт GitHub): считаем индекс пустым
+        return {"version": 1, "tracks": {}}, j["sha"]
+    try:
+        data = json.loads(text)
+        if not isinstance(data, dict):
+            raise ValueError
+    except ValueError:
+        raise RuntimeError("index.json в репозитории повреждён: открой его на GitHub и оставь внутри {} или удали файл")
+    if not isinstance(data.get("tracks"), dict):
+        data["tracks"] = {}
+    data.setdefault("version", 1)
     return data, j["sha"]
 
 def sniff_audio(data: bytes):
@@ -147,11 +157,12 @@ def add_track_to_repo(track_id: str, data: bytes, ext: str, title: str, artist: 
     from datetime import date
     path = f"tracks/{track_id}{ext}"
     with INDEX_LOCK:
+        loaded = load_own_index()  # если индекс повреждён, падаем до записи файла
         cur = gh_get(path)
         r = gh_put(path, data, f"Добавлен {track_id}: {artist} — {title}", cur["sha"] if cur else None)
         r.raise_for_status()
         for attempt in range(4):
-            idx, sha = load_own_index()
+            idx, sha = loaded if attempt == 0 else load_own_index()
             prev = idx["tracks"].get(track_id) or {}
             old = prev.get("file")
             today = date.today().isoformat()
@@ -185,7 +196,15 @@ def load_censor_map():
             idx, _ = load_own_index()
             for tid, meta in idx["tracks"].items():
                 new_map[str(tid)] = own_url(meta["file"])
-            logging.info(f"Из своего репозитория: {len(idx['tracks'])} замен")
+            r = requests.get(own_url("tracks"), headers=gh_headers(), timeout=30)
+            extra = 0
+            if r.ok:
+                for f in r.json():
+                    m = re.fullmatch(r"(\d+)\.\w+", f.get("name", ""))
+                    if m and f.get("type") == "file" and m.group(1) not in new_map:
+                        new_map[m.group(1)] = own_url(f"tracks/{f['name']}")
+                        extra += 1
+            logging.info(f"Из своего репозитория: {len(idx['tracks'])} замен по индексу, ещё {extra} файлов без записи в индексе")
         except Exception as e:
             logging.error(f"Свой репозиторий не прочитан: {e}")
     # первый список ссылается на репозитории FkCensorData_01 ... _23
