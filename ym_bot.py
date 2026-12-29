@@ -1423,6 +1423,16 @@ async def tg_download(bot, file_id: str) -> bytes:
             await asyncio.sleep(3 * (attempt + 1))
     raise RuntimeError(f"Telegram не отдал файл ({type(last).__name__})")
 
+def with_yandex_cover(token: str, track_id: str, data: bytes, ext: str, title: str, artist: str) -> bytes:
+    """Вшивает в файл обложку трека из Яндекс.Музыки, чтобы в репозитории лежал файл с правильной обложкой."""
+    try:
+        res = get_client(token).tracks([track_id])
+        if res:
+            return add_cover(data, ext, res[0], title, artist)
+    except Exception as e:
+        logging.warning(f"Обложку {track_id} не получили: {e}")
+    return data
+
 def lookup_track(token: str, track_id: str):
     res = get_client(token).tracks([track_id])
     if not res:
@@ -1540,6 +1550,7 @@ async def got_add_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await status.edit_text("Это не похоже на аудиофайл (mp3, m4a, flac, ogg). Пришли другой.", reply_markup=BACK_KEYBOARD)
             return ADD_FILE
         track_id, title, artist = ud["add_id"], ud["add_title"], ud["add_artist"]
+        data = await asyncio.to_thread(with_yandex_cover, ym_token(update.effective_user.id), track_id, data, kind[0], title, artist)
         url = await asyncio.to_thread(add_track_to_repo, track_id, data, kind[0], title, artist)
         CENSOR_MAP[track_id] = url  # работает сразу, без перезапуска
     except Exception as e:
@@ -1580,17 +1591,18 @@ def file_hints(data: bytes, name: str, tg_title=None, tg_artist=None):
             title = stem.strip()
     return (title or "").strip(), (artist or "").strip()
 
-def rank_candidates(cands, title: str, artist: str):
+def match_score(c, title: str, artist: str) -> float:
     from difflib import SequenceMatcher
-    def score(c):
-        t = SequenceMatcher(None, norm_text(title), norm_text(c["title"])).ratio()
-        if not artist:
-            return t
-        a = SequenceMatcher(None, norm_text(artist), norm_text(c["artist"])).ratio()
-        if norm_text(artist) and norm_text(artist) in norm_text(c["artist"]):
-            a = max(a, 0.9)
-        return 0.65 * t + 0.35 * a
-    return sorted(cands, key=score, reverse=True)
+    t = SequenceMatcher(None, norm_text(title), norm_text(c["title"])).ratio()
+    if not artist:
+        return t
+    a = SequenceMatcher(None, norm_text(artist), norm_text(c["artist"])).ratio()
+    if norm_text(artist) and norm_text(artist) in norm_text(c["artist"]):
+        a = max(a, 0.9)
+    return 0.65 * t + 0.35 * a
+
+def rank_candidates(cands, title: str, artist: str):
+    return sorted(cands, key=lambda c: match_score(c, title, artist), reverse=True)
 
 def batch_search(token: str, title: str, artist: str):
     query = f"{artist} {title}".strip()
@@ -1639,8 +1651,10 @@ async def batch_add_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
                   "tg_title": getattr(media, "title", None), "tg_artist": getattr(media, "performer", None)})
     ud["total"] = ud.get("total", 0) + 1
     if not ud.get("reviewing"):  # пока копим файлы, держим одно сообщение со счётчиком
-        kb = InlineKeyboardMarkup([[InlineKeyboardButton(f"▶️ Разобрать ({len(queue)})", callback_data="bt:go")], [BACK_BUTTON]])
-        text = f"Принято файлов: {len(queue)}. Когда отправишь все, нажми «Разобрать»."
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton(f"📋 Разобрать списком ({len(queue)})", callback_data="bt:list")],
+                                   [InlineKeyboardButton("👆 По одному", callback_data="bt:go")], [BACK_BUTTON]])
+        text = (f"Принято файлов: {len(queue)}. Когда отправишь все, нажми «Разобрать списком»: "
+                "я покажу весь результат одним сообщением, а ты поправишь только неверное.")
         if "count_msg" in ud:
             try:
                 await context.bot.edit_message_text(text, chat_id=msg.chat_id, message_id=ud["count_msg"], reply_markup=kb)
@@ -1679,7 +1693,7 @@ async def review_next(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def finish_batch(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ud = context.user_data
     added, skipped = ud.get("added", 0), ud.get("skipped", 0)
-    for k in ("queue", "cur", "reviewing", "count_msg", "total", "done_n", "added", "skipped"):
+    for k in ("queue", "cur", "reviewing", "count_msg", "total", "done_n", "added", "skipped", "items", "await_q"):
         ud.pop(k, None)
     await update.effective_chat.send_message(
         f"Готово: добавлено {added}, пропущено {skipped}.\nТеперь запусти «без цензуры»: оригиналы заменятся.",
@@ -1693,6 +1707,14 @@ async def batch_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return KIND
     action = query.data.split(":", 1)[1]
     await query.answer()
+    if action == "list":
+        if not ud.get("queue"):
+            await query.edit_message_text("Очередь пуста. Пришли файлы.", reply_markup=BACK_KEYBOARD)
+            return ADD_BATCH
+        ud["reviewing"] = True
+        await query.edit_message_text(f"Анализирую {len(ud['queue'])} файл(ов)...")
+        await bulk_analyze(update, context, query.message)
+        return ADD_BATCH
     if action == "go":
         if not ud.get("queue"):
             await query.edit_message_text("Очередь пуста. Пришли файлы.", reply_markup=BACK_KEYBOARD)
@@ -1719,7 +1741,9 @@ async def batch_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         c = cur["cands"][cur["i"]]
         await query.edit_message_text(f"Записываю: {c['label']}...")
         try:
-            url = await asyncio.to_thread(add_track_to_repo, c["id"], cur["data"], cur["ext"], c["title"], c["artist"])
+            data = await asyncio.to_thread(with_yandex_cover, ym_token(update.effective_user.id), c["id"],
+                                           cur["data"], cur["ext"], c["title"], c["artist"])
+            url = await asyncio.to_thread(add_track_to_repo, c["id"], data, cur["ext"], c["title"], c["artist"])
             CENSOR_MAP[c["id"]] = url
         except Exception as e:
             logging.exception("batch add failed")
@@ -1739,6 +1763,8 @@ async def batch_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     cur = ud.get("cur")
     if not is_admin(update):
         return KIND
+    if ud.get("await_q") is not None and ud.get("items"):
+        return await bulk_text_query(update, context)
     if not cur:
         await update.message.reply_text("Сначала нажми «Разобрать» или пришли ещё файлы.")
         return ADD_BATCH
@@ -1751,6 +1777,203 @@ async def batch_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return ADD_BATCH
     cur["cands"], cur["i"] = rank_candidates(found, query_text, ""), 0
     await update.message.reply_text(review_text(cur, len(ud["queue"])), reply_markup=review_keyboard(cur))
+    return ADD_BATCH
+
+# ---------- списочный разбор: одно сообщение на всю пачку ----------
+CONFIDENT = 0.8
+
+def bulk_cand(it):
+    return it["cands"][it["i"]] if it["cands"] else None
+
+def bulk_status(it) -> str:
+    c = bulk_cand(it)
+    if not c:
+        return "none"
+    if source_of(c["id"]):
+        return "exists"
+    return "ok" if it.get("manual") or match_score(c, it["title"], it["artist"]) >= CONFIDENT else "weak"
+
+def bulk_line(n: int, it: dict) -> str:
+    st = bulk_status(it)
+    if it.get("done"):
+        return f"{n} ✅ добавлено: {bulk_cand(it)['label'][:60]}"
+    if st == "none":
+        return f"{n} ❌ {it.get('error') or 'не нашёл'}: {it['name'][:40]}"
+    mark = "☑️" if it["inc"] else "⬜"
+    note = {"ok": "", "weak": "  ❓ не уверен", "exists": f"  ⚠️ уже есть {source_of(bulk_cand(it)['id'])}"}[st]
+    return f"{n} {mark} {bulk_cand(it)['label'][:60]}{note}"
+
+def bulk_text(items) -> str:
+    lines = "\n".join(bulk_line(i + 1, it) for i, it in enumerate(items))
+    head = f"Разобрал {len(items)} файл(ов). Нажми номер, чтобы поправить.\n\n"
+    legend = ("\n\n☑️ добавлю, ⬜ пропущу\n❓ не уверен в совпадении\n⚠️ замена уже есть в базе: по умолчанию пропущу, "
+              "нажми номер и включи, чтобы заменить\n❌ не нашёл")
+    return (head + lines + legend)[:4000]
+
+def bulk_keyboard(items):
+    btns = []
+    for i, it in enumerate(items):
+        if it.get("done"):
+            label = f"{i + 1}✅"
+        elif not it["cands"]:
+            label = f"{i + 1}❌"
+        else:
+            label = f"{i + 1}{'☑️' if it['inc'] else '⬜'}"
+        btns.append(InlineKeyboardButton(label, callback_data=f"bk:open:{i}"))
+    rows = [btns[k:k + 5] for k in range(0, len(btns), 5)]
+    k = sum(1 for it in items if it["inc"] and it["cands"] and not it.get("done"))
+    if k:
+        rows.append([InlineKeyboardButton(f"✅ Добавить выбранные ({k})", callback_data="bk:all")])
+    rows.append([InlineKeyboardButton("⏹ Закрыть", callback_data="bk:close")])
+    return InlineKeyboardMarkup(rows)
+
+def bulk_detail_text(n: int, it: dict) -> str:
+    head = f"Файл {n}: {it['name']}\nПо файлу: {it['artist'] or '?'} — {it['title'] or '?'}"
+    c = bulk_cand(it)
+    if not c:
+        return head + "\n\nНичего не нашёл. Нажми «Свой запрос»."
+    state = "будет добавлено" if it["inc"] else "не будет добавлено"
+    return (head + f"\n\nВариант {it['i'] + 1}/{len(it['cands'])}:\n{c['label']}\nID {c['id']}"
+            + exists_note(c["id"]).replace("Добавить файл, чтобы заменить её?", "").replace(
+                "Добавить свой файл, чтобы он был в приоритете?", "") + f"\n\nСейчас: {state}.")
+
+def bulk_detail_keyboard(i: int, it: dict):
+    rows = []
+    if it["cands"]:
+        rows.append([InlineKeyboardButton("⬜ Не добавлять" if it["inc"] else "☑️ Добавить", callback_data=f"bk:tog:{i}")])
+        if len(it["cands"]) > 1:
+            rows.append([InlineKeyboardButton("➡️ Другой вариант", callback_data=f"bk:next:{i}")])
+    rows.append([InlineKeyboardButton("🔍 Свой запрос", callback_data=f"bk:q:{i}")])
+    rows.append([InlineKeyboardButton("⬅️ К списку", callback_data="bk:back")])
+    return InlineKeyboardMarkup(rows)
+
+async def bulk_analyze(update: Update, context: ContextTypes.DEFAULT_TYPE, msg):
+    ud = context.user_data
+    token = ym_token(update.effective_user.id)
+    queue, ud["queue"] = ud["queue"], []
+    sem = asyncio.Semaphore(3)
+    finished = 0
+
+    async def one(q):
+        nonlocal finished
+        item = {"file_id": q["file_id"], "name": q["name"], "title": "", "artist": "", "cands": [], "i": 0,
+                "inc": False}
+        async with sem:
+            try:
+                data = await tg_download(context.bot, q["file_id"])
+                kind = sniff_audio(data)
+                if len(data) < 100000 or not kind:
+                    raise ValueError("не аудиофайл")
+                item["ext"] = kind[0]
+                item["title"], item["artist"] = file_hints(data, q["name"], q["tg_title"], q["tg_artist"])
+                item["cands"] = await asyncio.to_thread(batch_search, token, item["title"], item["artist"])
+            except Exception as e:
+                logging.warning(f"Файл пачки не разобран: {e}")
+                item["error"] = str(e)[:60]
+        item["inc"] = bulk_status(item) == "ok"
+        finished += 1
+        try:
+            await msg.edit_text(f"Анализирую файлы: {finished}/{len(queue)}...")
+        except Exception:
+            pass
+        return item
+
+    ud["items"] = list(await asyncio.gather(*[one(q) for q in queue]))
+    ud.pop("await_q", None)
+    await msg.edit_text(bulk_text(ud["items"]), reply_markup=bulk_keyboard(ud["items"]))
+
+async def bulk_text_query(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    ud = context.user_data
+    i = ud.pop("await_q")
+    it = ud["items"][i]
+    try:
+        found = await asyncio.to_thread(search_any_tracks, ym_token(update.effective_user.id), update.message.text.strip())
+    except Exception as e:
+        await update.message.reply_text(f"Поиск не удался: {e}")
+        return ADD_BATCH
+    it["cands"], it["i"] = rank_candidates(found, update.message.text, ""), 0
+    it["manual"] = True
+    it["inc"] = bool(it["cands"]) and bulk_status(it) != "exists"
+    await update.message.reply_text(bulk_detail_text(i + 1, it), reply_markup=bulk_detail_keyboard(i, it))
+    return ADD_BATCH
+
+async def bulk_commit(update: Update, context: ContextTypes.DEFAULT_TYPE, msg):
+    ud = context.user_data
+    items = ud["items"]
+    token = ym_token(update.effective_user.id)
+    todo = [it for it in items if it["inc"] and it["cands"] and not it.get("done")]
+    added, failed = 0, []
+    for n, it in enumerate(todo, 1):
+        c = bulk_cand(it)
+        try:
+            await msg.edit_text(f"Добавляю {n}/{len(todo)}: {c['label'][:80]}")
+        except Exception:
+            pass
+        try:
+            data = await tg_download(context.bot, it["file_id"])
+            kind = sniff_audio(data)
+            if not kind:
+                raise ValueError("не аудиофайл")
+            data = await asyncio.to_thread(with_yandex_cover, token, c["id"], data, kind[0], c["title"], c["artist"])
+            url = await asyncio.to_thread(add_track_to_repo, c["id"], data, kind[0], c["title"], c["artist"])
+            CENSOR_MAP[c["id"]] = url
+            it["done"], it["inc"] = True, False
+            added += 1
+        except Exception as e:
+            logging.warning(f"Не добавлено {c['id']}: {e}")
+            failed.append(f"{c['label'][:50]}: {str(e)[:60]}")
+    text = f"Добавлено: {added}."
+    if failed:
+        text += "\n\n❗ Не получилось (можно нажать «Добавить выбранные» ещё раз):\n" + "\n".join(failed[:10])
+    elif added:
+        text += "\nТеперь запусти «без цензуры»: оригиналы заменятся."
+    await update.effective_chat.send_message(text)
+    await msg.edit_text(bulk_text(items), reply_markup=bulk_keyboard(items))
+
+async def bulk_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    ud = context.user_data
+    if not is_admin(update):
+        await query.answer("Только для админов.", show_alert=True)
+        return KIND
+    await query.answer()
+    parts = query.data.split(":")
+    action = parts[1]
+    items = ud.get("items")
+    if not items:
+        await query.edit_message_text("Список устарел. Пришли файлы заново.", reply_markup=BACK_KEYBOARD)
+        return ADD_ID
+    idx = int(parts[2]) if len(parts) > 2 else None
+    msg = query.message
+    if action == "open":
+        await msg.edit_text(bulk_detail_text(idx + 1, items[idx]), reply_markup=bulk_detail_keyboard(idx, items[idx]))
+    elif action == "tog":
+        items[idx]["inc"] = not items[idx]["inc"]
+        await msg.edit_text(bulk_detail_text(idx + 1, items[idx]), reply_markup=bulk_detail_keyboard(idx, items[idx]))
+    elif action == "next":
+        it = items[idx]
+        it["i"] = (it["i"] + 1) % len(it["cands"])
+        it["manual"] = True
+        it["inc"] = bulk_status(it) != "exists"
+        await msg.edit_text(bulk_detail_text(idx + 1, it), reply_markup=bulk_detail_keyboard(idx, it))
+    elif action == "q":
+        ud["await_q"] = idx
+        await msg.edit_text(f"Файл {idx + 1}: {items[idx]['name']}\n\nНапиши название трека, как его искать:")
+    elif action == "back":
+        ud.pop("await_q", None)
+        await msg.edit_text(bulk_text(items), reply_markup=bulk_keyboard(items))
+    elif action == "all":
+        await bulk_commit(update, context, msg)
+    elif action == "close":
+        added = sum(1 for it in items if it.get("done"))
+        left = len(ud.get("queue") or [])
+        for k in ("items", "await_q", "reviewing", "count_msg", "total", "done_n", "added", "skipped"):
+            ud.pop(k, None)
+        await msg.edit_text(f"Готово, добавлено файлов: {added}.")
+        await update.effective_chat.send_message(
+            "Что дальше?" + (f"\nВ очереди осталось файлов: {left}. Пришли ещё один, чтобы продолжить." if left else ""),
+            reply_markup=menu_for(update))
+        return ADD_ID
     return ADD_BATCH
 
 async def add_file_hint(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1789,7 +2012,8 @@ def main():
             ADD_ID: [CallbackQueryHandler(got_add_choice, pattern=r"^addc:\d+$"),
                      MessageHandler(filters.AUDIO | filters.Document.AUDIO, batch_add_file),
                      MessageHandler(filters.TEXT & ~filters.COMMAND, got_add_id)],
-            ADD_BATCH: [CallbackQueryHandler(batch_button, pattern=r"^bt:(go|ok|next|skip|query|stop)$"),
+            ADD_BATCH: [CallbackQueryHandler(batch_button, pattern=r"^bt:(go|list|ok|next|skip|query|stop)$"),
+                        CallbackQueryHandler(bulk_button, pattern=r"^bk:"),
                         MessageHandler(filters.AUDIO | filters.Document.AUDIO, batch_add_file),
                         MessageHandler(filters.TEXT & ~filters.COMMAND, batch_text)],
             ADD_FILE: [CallbackQueryHandler(got_add_choice, pattern=r"^addc:\d+$"),
