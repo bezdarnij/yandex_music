@@ -60,16 +60,19 @@ UPLOAD_PROMPT = "Плейлист: {name}\nПришли mp3-файл (до 20 М
 MAX_PLAYLIST_BUTTONS = 40
 MAX_RESULTS = 8
 LIKED_KIND = "3"  # служебный плейлист «Мне нравится»
-KIND_PATTERN = "^kind:(track|album|copy|uncensor|upload|addrepo)$"
+KIND_PATTERN = "^kind:(track|album|copy|uncensor|upload|addrepo|reload)$"
 
 BACK_BUTTON = InlineKeyboardButton("⬅️ В главное меню", callback_data="menu")
 BACK_KEYBOARD = InlineKeyboardMarkup([[BACK_BUTTON]])
 def menu_for(update):
     """Главное меню; админам с настроенным репозиторием добавляется кнопка пополнения базы."""
     user = update.effective_user
-    if OWN_REPO_ON and user and user.id in OWNER_IDS:
-        return InlineKeyboardMarkup(list(KIND_KEYBOARD.inline_keyboard) +
-                                    [[InlineKeyboardButton("🛠 Добавить замену в базу", callback_data="kind:addrepo")]])
+    if user and user.id in OWNER_IDS:
+        extra = []
+        if OWN_REPO_ON:
+            extra.append([InlineKeyboardButton("🛠 Добавить замену в базу", callback_data="kind:addrepo")])
+        extra.append([InlineKeyboardButton("🔄 Обновить базу замен", callback_data="kind:reload")])
+        return InlineKeyboardMarkup(list(KIND_KEYBOARD.inline_keyboard) + extra)
     return KIND_KEYBOARD
 
 KIND_KEYBOARD = InlineKeyboardMarkup([
@@ -661,7 +664,7 @@ def add_cover(data: bytes, ext: str, track, title: str, artist: str) -> bytes:
             except ID3NoHeaderError:
                 tags = ID3()
             tags.delall("APIC")
-            tags.add(APIC(encoding=3, mime=mime, type=3, desc="Cover", data=cover))
+            tags.add(APIC(encoding=0, mime=mime, type=3, desc="", data=cover))  # самая совместимая запись обложки
             tags.add(TIT2(encoding=3, text=title))
             tags.add(TPE1(encoding=3, text=artist))
             buf.seek(0)
@@ -1154,6 +1157,16 @@ async def got_kind(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ud = context.user_data
     ud.clear()
     ud["kind"] = kind
+    if kind == "reload":  # перечитать базу вручную, например после правок в репозитории на GitHub
+        if update.effective_user.id not in OWNER_IDS:
+            await query.edit_message_text("Это только для админов.", reply_markup=BACK_KEYBOARD)
+            return KIND
+        await query.edit_message_text("Обновляю базу замен, это займёт несколько секунд...")
+        await asyncio.to_thread(load_censor_map)
+        own = sum(1 for u in CENSOR_MAP.values() if u.startswith(OWN_API))
+        await query.edit_message_text(f"✅ База обновлена: всего замен {len(CENSOR_MAP)}, из твоего репозитория {own}.",
+                                      reply_markup=menu_for(update))
+        return KIND
     if kind == "addrepo":
         if not OWN_REPO_ON or update.effective_user.id not in OWNER_IDS:
             await query.edit_message_text("Это только для админов, и в окружении нужны GITHUB_TOKEN и GITHUB_REPO.", reply_markup=BACK_KEYBOARD)
