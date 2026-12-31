@@ -26,7 +26,6 @@ logging.getLogger("httpcore").setLevel(logging.WARNING)
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 YM_TOKEN = os.environ.get("YM_TOKEN")
 OWNER_IDS = {int(x) for x in os.environ["OWNER_IDS"].replace(" ", "").split(",") if x}
-
 USER_TOKENS = {}  # токены гостей: только в памяти, пропадают при засыпании Render
 CLIENTS = {}
 
@@ -642,6 +641,92 @@ def track_name(short) -> str:
             time.sleep(3)
     return "трек без названия"
 
+MP3_BITRATES = {
+    1: [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320],      # MPEG-1 Layer III
+    2: [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160],          # MPEG-2 и 2.5 Layer III
+}
+MP3_RATES = {3: [44100, 48000, 32000], 2: [22050, 24000, 16000], 0: [11025, 12000, 8000]}
+
+def mp3_frame_len(h: bytes):
+    """Длина кадра MP3 Layer III по заголовку или None, если это не заголовок."""
+    if len(h) < 4 or h[0] != 0xFF or (h[1] & 0xE0) != 0xE0:
+        return None
+    version, layer = (h[1] >> 3) & 3, (h[1] >> 1) & 3
+    br_i, sr_i, pad = (h[2] >> 4) & 15, (h[2] >> 2) & 3, (h[2] >> 1) & 1
+    if version == 1 or layer != 1 or br_i in (0, 15) or sr_i == 3:
+        return None
+    bitrate = MP3_BITRATES[1 if version == 3 else 2][br_i] * 1000
+    rate = MP3_RATES[version][sr_i]
+    return (144 if version == 3 else 72) * bitrate // rate + pad
+
+def mp3_crc16(chunk: bytes) -> int:
+    crc = 0xFFFF
+    for byte in chunk:
+        for i in range(7, -1, -1):
+            top = (crc >> 15) & 1
+            crc = (crc << 1) & 0xFFFF
+            if top ^ ((byte >> i) & 1):
+                crc ^= 0x8005
+    return crc
+
+def mp3_crc_span(frame_head: bytes) -> int:
+    """Длина побочной информации кадра, которая входит в контрольную сумму."""
+    mono = (frame_head[3] >> 6) == 3
+    mpeg1 = ((frame_head[1] >> 3) & 3) == 3
+    return (17 if mono else 32) if mpeg1 else (9 if mono else 17)
+
+def mp3_first_frames(data: bytes):
+    """Позиции первых кадров MP3 после тегов: список (позиция, длина, служебный ли кадр Xing/Info)."""
+    pos = 0
+    if data[:3] == b"ID3":
+        size = (data[6] & 127) << 21 | (data[7] & 127) << 14 | (data[8] & 127) << 7 | (data[9] & 127)
+        pos = 10 + size + (10 if data[5] & 0x10 else 0)
+    while pos < len(data) - 4 and not mp3_frame_len(data[pos:pos + 4]):
+        pos += 1
+        if pos > 20000:
+            return []
+    frames = []
+    for _ in range(2):
+        n = mp3_frame_len(data[pos:pos + 4])
+        if not n or not mp3_frame_len(data[pos + n:pos + n + 4]):  # следующий кадр обязан быть на месте
+            return []
+        info = b"Xing" in data[pos:pos + 60] or b"Info" in data[pos:pos + 60]
+        frames.append((pos, n, info))
+        pos += n
+        if not info:
+            break
+    return frames
+
+def make_unique(data: bytes, ext: str, mode: str = "flag") -> bytes:  # noqa
+    """Яндекс узнаёт уже загружавшийся звук и подставляет старую запись с прежней обложкой.
+    mode="flag": меняем служебный бит заголовка первого кадра, звук остаётся тем же.
+    mode="trim": убираем первый звуковой кадр (~26 мс). При любой неуверенности возвращаем файл как был."""
+    if ext != ".mp3":
+        return data
+    try:
+        frames = mp3_first_frames(data)
+        if not frames or frames[-1][2]:
+            return data
+        pos, n, _ = frames[-1]
+        if mode == "trim":
+            return data[:frames[0][0]] + data[pos + n:]
+        out = bytearray(data)
+        if out[pos + 1] & 1 == 0:  # у кадра есть контрольная сумма: она считается и от этого бита
+            span = mp3_crc_span(out[pos:pos + 4])
+            body = lambda: bytes(out[pos + 2:pos + 4]) + bytes(out[pos + 6:pos + 6 + span])
+            stored = out[pos + 4] << 8 | out[pos + 5]
+            if mp3_crc16(body()) != stored:  # не смогли воспроизвести контрольную сумму: ничего не трогаем
+                return data
+            out[pos + 2] ^= 0x01
+            crc = mp3_crc16(body())
+            out[pos + 4], out[pos + 5] = crc >> 8, crc & 255
+        else:
+            out[pos + 2] ^= 0x01  # private bit: на декодирование не влияет
+        return bytes(out)
+    except Exception as e:
+        logging.warning(f"Не удалось изменить файл: {e}")
+        return data
+
 def add_cover(data: bytes, ext: str, track, title: str, artist: str) -> bytes:
     """Вшивает обложку оригинала и теги в файл. При ошибке возвращает файл как был."""
     try:
@@ -806,6 +891,7 @@ def uncensor_job(token: str, src_kind, state: dict, stop, progress=None) -> str:
                     continue
                 logging.info(f"Трек {i}/{len(shorts)}: скачиваю {track_id}")
                 data, ext, mime = fetch(track_id)
+                data = make_unique(data, ext)
                 covered = add_cover(data, ext, track, title, artist)
                 if covered is data:  # add_cover вернул файл как был: обложки нет
                     no_cover.append(title)
