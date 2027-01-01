@@ -825,6 +825,88 @@ def add_cover(data: bytes, ext: str, track, title: str, artist: str) -> bytes:
         logging.warning(f"Обложку для «{title}» добавить не удалось: {e}")
         return data
 
+GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN")
+GITHUB_REPO = os.environ.get("GITHUB_REPO", "bezdarnij/yandex_music")
+TEMPLATE_NAME = "cover_template.jpg"  # должен лежать в корне репозитория
+
+def github_template(method: str, **kwargs):
+    import requests
+    headers = {"Accept": kwargs.pop("accept", "application/vnd.github+json")}
+    if GITHUB_TOKEN:
+        headers["Authorization"] = f"Bearer {GITHUB_TOKEN}"
+    url = f"https://api.github.com/repos/{GITHUB_REPO}/contents/{TEMPLATE_NAME}"
+    return requests.request(method, url, headers=headers, timeout=30, **kwargs)
+
+def load_template() -> bytes:
+    """Свежий шаблон с GitHub; если GitHub не ответил, копия из деплоя."""
+    try:
+        r = github_template("GET", accept="application/vnd.github.raw+json")
+        r.raise_for_status()
+        return r.content
+    except Exception as e:
+        logging.warning(f"Шаблон обложки с GitHub не получен: {type(e).__name__}")
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), TEMPLATE_NAME), "rb") as f:
+            return f.read()
+
+def save_template(image: bytes):
+    import base64
+    old = github_template("GET")
+    if old.status_code != 404:
+        old.raise_for_status()
+    body = {"message": "Новая обложка плейлистов [skip render]",  # без передеплоя бота
+            "content": base64.b64encode(image).decode()}
+    if old.status_code == 200:
+        body["sha"] = old.json()["sha"]
+    github_template("PUT", json=body).raise_for_status()
+
+async def set_template(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Картинка с подписью /uncover от админа становится новым шаблоном."""
+    msg = update.message
+    if update.effective_user.id not in OWNER_IDS:
+        await msg.reply_text("Эту обложку может менять только админ.")
+        return
+    if not GITHUB_TOKEN:
+        await msg.reply_text("Не задан GITHUB_TOKEN в окружении Render.")
+        return
+    try:
+        import io
+        from PIL import Image, ImageOps
+        file_id = msg.photo[-1].file_id if msg.photo else msg.document.file_id
+        raw = bytes(await (await context.bot.get_file(file_id)).download_as_bytearray())
+        out = io.BytesIO()
+        ImageOps.fit(Image.open(io.BytesIO(raw)).convert("RGB"), (1024, 1024)).save(out, "JPEG", quality=95)
+        await asyncio.to_thread(save_template, out.getvalue())
+        preview = await asyncio.to_thread(draw_cover, "Пример")
+    except Exception as e:
+        logging.warning(f"Шаблон обложки не сохранён: {type(e).__name__}: {e}")
+        await msg.reply_text("Не получилось сохранить обложку, подробности в логах Render.")
+        return
+    await msg.reply_photo(preview, caption="✅ Сохранил на GitHub. Так будут выглядеть новые обложки.")
+
+def draw_cover(title: str) -> bytes:
+    """Шаблон cover_template.jpg, где вместо слова «НАЗВАНИЕ» стоит название плейлиста."""
+    import io, textwrap
+    from PIL import Image, ImageDraw, ImageFont
+    here = os.path.dirname(os.path.abspath(__file__))
+    img = Image.open(io.BytesIO(load_template())).convert("RGB").resize((1024, 1024))
+    draw = ImageDraw.Draw(img)
+    for y in range(325, 540):  # стираем «НАЗВАНИЕ» цветом фона из той же строки
+        draw.line((60, y, 964, y), fill=img.getpixel((30, y)))
+    title = title.upper().strip()
+    if len(title) > 14 and " " in title:
+        title = "\n".join(textwrap.wrap(title, max(14, len(title) // 2 + 3), max_lines=2, placeholder="…"))
+    font = ImageFont.truetype(os.path.join(here, "font.ttf"), 220)
+    box = [int(v) for v in draw.multiline_textbbox((0, 0), title, font=font, align="center", spacing=20)]
+    layer = Image.new("L", (box[2] - box[0] + 4, box[3] - box[1] + 4), 0)
+    ImageDraw.Draw(layer).multiline_text((2 - box[0], 2 - box[1]), title, font=font, fill=255, align="center", spacing=20)
+    width, height = layer.width * 0.85, layer.height  # чуть уже, как в шаблоне
+    scale = min(1, 860 / width, 200 / height)
+    layer = layer.resize((max(1, round(width * scale)), max(1, round(height * scale))))
+    img.paste((255, 255, 255), (512 - layer.width // 2, 432 - layer.height // 2), layer)
+    out = io.BytesIO()
+    img.save(out, "JPEG", quality=95)
+    return out.getvalue()
+
 def uncensor_job(token: str, src_kind, state: dict, stop, progress=None) -> str:
     """Дописывает в копию только новые треки; заменённые берёт из FckCensorData."""
     if not CENSOR_READY.wait(120) or not CENSOR_MAP:
@@ -840,6 +922,10 @@ def uncensor_job(token: str, src_kind, state: dict, stop, progress=None) -> str:
     dst, created = get_or_create_playlist(client, f"{src.title} (без цензуры)")
     if str(dst.kind) == str(src.kind):
         return "Исходный и целевой плейлист совпадают. Переименуйте исходный плейлист."
+    try:
+        client.users_playlists_cover_upload(dst.kind, draw_cover(src.title), "cover.jpg")
+    except Exception as e:
+        logging.warning(f"Обложку плейлиста поставить не удалось: {type(e).__name__}: {e}")
     dst = refresh(client, dst)
 
     state["incomplete"] = True
@@ -2215,6 +2301,7 @@ def main():
         allow_reentry=True,  # кнопки меню работают из любого шага
     )
     app.add_handler(CallbackQueryHandler(uncensor_button, pattern="^unc:(stop|retry|failed)$"))
+    app.add_handler(MessageHandler((filters.PHOTO | filters.Document.IMAGE) & filters.CaptionRegex(r"^/uncover"), set_template))
     app.add_handler(conv)
     app.add_handler(CallbackQueryHandler(stale))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, stale))
