@@ -935,6 +935,9 @@ def uncensor_job(token: str, src_kind, state: dict, stop, progress=None) -> str:
                     continue
                 logging.info(f"Трек {i}/{len(shorts)}: скачиваю {track_id}")
                 data, ext, mime = fetch(track_id)
+                if ext == ".mp3":
+                    data = strip_inner_id3(data)  # иначе на части файлов биты не меняются
+                data = make_unique(data, ext)  # новый отпечаток, звук тот же
                 covered = add_cover(data, ext, track, title, artist)
                 if covered is data:  # add_cover вернул файл как был: обложки нет
                     no_cover.append(title)
