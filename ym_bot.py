@@ -675,6 +675,24 @@ def mp3_crc_span(frame_head: bytes) -> int:
     mpeg1 = ((frame_head[1] >> 3) & 3) == 3
     return (17 if mono else 32) if mpeg1 else (9 if mono else 17)
 
+def strip_inner_id3(data: bytes) -> bytes:
+    """Вырезает лишний ID3-тег, застрявший сразу после служебного кадра (из-за него файл не менялся)."""
+    start = 0
+    if data[:3] == b"ID3":
+        start = 10 + ((data[6] & 127) << 21 | (data[7] & 127) << 14 | (data[8] & 127) << 7 | (data[9] & 127))
+        start += 10 if data[5] & 0x10 else 0
+    pos = data.find(b"\xff", start, start + 20000)
+    while pos >= 0 and not mp3_frame_len(data[pos:pos + 4]):
+        pos = data.find(b"\xff", pos + 1, start + 20000)
+    if pos < 0:
+        return data
+    pos += mp3_frame_len(data[pos:pos + 4])
+    if data[pos:pos + 3] != b"ID3":
+        return data
+    size = 10 + ((data[pos + 6] & 127) << 21 | (data[pos + 7] & 127) << 14 | (data[pos + 8] & 127) << 7 | (data[pos + 9] & 127))
+    size += 10 if data[pos + 5] & 0x10 else 0
+    return data[:pos] + data[pos + size:]
+
 def mp3_first_frames(data: bytes):
     """Позиции первых кадров MP3 после тегов: список (позиция, длина, служебный ли кадр Xing/Info)."""
     pos = 0
@@ -686,7 +704,7 @@ def mp3_first_frames(data: bytes):
         if pos > 20000:
             return []
     frames = []
-    for _ in range(2):
+    for _ in range(5):  # служебных кадров бывает два подряд
         n = mp3_frame_len(data[pos:pos + 4])
         if not n or not mp3_frame_len(data[pos + n:pos + n + 4]):  # следующий кадр обязан быть на месте
             return []
@@ -917,7 +935,8 @@ def uncensor_job(token: str, src_kind, state: dict, stop, progress=None) -> str:
                     continue
                 logging.info(f"Трек {i}/{len(shorts)}: скачиваю {track_id}")
                 data, ext, mime = fetch(track_id)
-                data = make_unique(data, ext, "trim")  # минус первый кадр (~26 мс)
+                if ext == ".mp3":
+                    data = strip_inner_id3(data)
                 data = make_unique(data, ext)
                 covered = add_cover(data, ext, track, title, artist)
                 if covered is data:  # add_cover вернул файл как был: обложки нет
