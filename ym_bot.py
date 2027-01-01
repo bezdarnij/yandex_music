@@ -1157,9 +1157,9 @@ async def ensure_webhook(app: Application):
     for attempt in range(3):
         try:
             info = await app.bot.get_webhook_info(**slow)
-            if info.url != expected:
+            if info.url != expected or (info.allowed_updates and "callback_query" not in info.allowed_updates):
                 logging.warning(f"Вебхук был «{info.url}», ставлю заново")
-                await app.bot.set_webhook(url=expected, secret_token=WEBHOOK_SECRET, **slow)
+                await app.bot.set_webhook(url=expected, secret_token=WEBHOOK_SECRET, allowed_updates=Update.ALL_TYPES, **slow)
                 logging.info("Вебхук восстановлен")
             return
         except Exception as e:
@@ -2172,7 +2172,7 @@ def main():
     app.add_handler(conv)
     app.add_handler(CallbackQueryHandler(stale))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, stale))
-    app.run_webhook(listen="0.0.0.0", port=PORT, url_path=WEBHOOK_SECRET, webhook_url=f"{BASE_URL}/{WEBHOOK_SECRET}", secret_token=WEBHOOK_SECRET, bootstrap_retries=5)
+    app.run_webhook(listen="0.0.0.0", port=PORT, url_path=WEBHOOK_SECRET, webhook_url=f"{BASE_URL}/{WEBHOOK_SECRET}", secret_token=WEBHOOK_SECRET, bootstrap_retries=5, allowed_updates=Update.ALL_TYPES)
 
 # ВАЖНО: исправлена опечатка (было "if name == 'main':")
 if __name__ == "__main__":
