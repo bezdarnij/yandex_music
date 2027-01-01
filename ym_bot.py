@@ -917,6 +917,7 @@ def uncensor_job(token: str, src_kind, state: dict, stop, progress=None) -> str:
                     continue
                 logging.info(f"Трек {i}/{len(shorts)}: скачиваю {track_id}")
                 data, ext, mime = fetch(track_id)
+                data = make_unique(data, ext, "trim")  # минус первый кадр (~26 мс)
                 data = make_unique(data, ext)
                 covered = add_cover(data, ext, track, title, artist)
                 if covered is data:  # add_cover вернул файл как был: обложки нет
