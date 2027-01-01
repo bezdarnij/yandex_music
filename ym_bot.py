@@ -697,6 +697,19 @@ def mp3_first_frames(data: bytes):
             break
     return frames
 
+def flip_private_bit(out: bytearray, pos: int):
+    """Меняет private bit кадра (на звук не влияет) и пересчитывает контрольную сумму, если она есть."""
+    if out[pos + 1] & 1:  # контрольной суммы нет
+        out[pos + 2] ^= 0x01
+        return
+    span = mp3_crc_span(out[pos:pos + 4])
+    body = lambda: bytes(out[pos + 2:pos + 4]) + bytes(out[pos + 6:pos + 6 + span])
+    if mp3_crc16(body()) != (out[pos + 4] << 8 | out[pos + 5]):  # сумму не воспроизвели: кадр не трогаем
+        return
+    out[pos + 2] ^= 0x01
+    crc = mp3_crc16(body())
+    out[pos + 4], out[pos + 5] = crc >> 8, crc & 255
+
 def make_unique(data: bytes, ext: str, mode: str = "flag") -> bytes:  # noqa
     """Яндекс узнаёт уже загружавшийся звук и подставляет старую запись с прежней обложкой.
     mode="flag": меняем служебный бит заголовка первого кадра, звук остаётся тем же.
@@ -711,17 +724,15 @@ def make_unique(data: bytes, ext: str, mode: str = "flag") -> bytes:  # noqa
         if mode == "trim":
             return data[:frames[0][0]] + data[pos + n:]
         out = bytearray(data)
-        if out[pos + 1] & 1 == 0:  # у кадра есть контрольная сумма: она считается и от этого бита
-            span = mp3_crc_span(out[pos:pos + 4])
-            body = lambda: bytes(out[pos + 2:pos + 4]) + bytes(out[pos + 6:pos + 6 + span])
-            stored = out[pos + 4] << 8 | out[pos + 5]
-            if mp3_crc16(body()) != stored:  # не смогли воспроизвести контрольную сумму: ничего не трогаем
-                return data
-            out[pos + 2] ^= 0x01
-            crc = mp3_crc16(body())
-            out[pos + 4], out[pos + 5] = crc >> 8, crc & 255
-        else:
-            out[pos + 2] ^= 0x01  # private bit: на декодирование не влияет
+        # каждый раз меняем случайный набор кадров: файл не совпадёт ни с одной прошлой загрузкой
+        mask = int.from_bytes(os.urandom(8), "big") | 1  # первый звуковой кадр меняется всегда
+        for i in range(64):
+            n = mp3_frame_len(out[pos:pos + 4])
+            if not n or pos + n > len(out):
+                break
+            if mask >> i & 1:
+                flip_private_bit(out, pos)
+            pos += n
         return bytes(out)
     except Exception as e:
         logging.warning(f"Не удалось изменить файл: {e}")
