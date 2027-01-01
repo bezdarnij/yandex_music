@@ -722,7 +722,7 @@ def make_unique(data: bytes, ext: str, mode: str = "flag") -> bytes:  # noqa
             return data
         pos, n, _ = frames[-1]
         if mode == "trim":
-            return data[:frames[0][0]] + data[pos + n:]
+            return data[:pos] + data[pos + n:]  # служебный кадр Xing/Info остаётся
         out = bytearray(data)
         # каждый раз меняем случайный набор кадров: файл не совпадёт ни с одной прошлой загрузкой
         mask = int.from_bytes(os.urandom(8), "big") | 1  # первый звуковой кадр меняется всегда
@@ -738,6 +738,20 @@ def make_unique(data: bytes, ext: str, mode: str = "flag") -> bytes:  # noqa
         logging.warning(f"Не удалось изменить файл: {e}")
         return data
 
+def to_jpeg(cover: bytes) -> bytes:
+    """Приводит обложку к обычному RGB JPEG. Если не вышло, возвращает как было."""
+    try:
+        import io
+        from PIL import Image
+        img = Image.open(io.BytesIO(cover))
+        logging.info(f"Исходная обложка: {img.format}, {img.mode}, {len(cover) // 1024} КБ")
+        out = io.BytesIO()
+        img.convert("RGB").save(out, "JPEG", quality=92)
+        return out.getvalue()
+    except Exception as e:
+        logging.warning(f"Обложку не удалось перевести в JPEG: {e}")
+        return cover
+
 def add_cover(data: bytes, ext: str, track, title: str, artist: str) -> bytes:
     """Вшивает обложку оригинала и теги в файл. При ошибке возвращает файл как был."""
     try:
@@ -750,6 +764,7 @@ def add_cover(data: bytes, ext: str, track, title: str, artist: str) -> bytes:
             cover = track.download_cover_bytes("400x400")
         except Exception:  # у самого трека нет обложки: берём обложку альбома
             cover = track.albums[0].download_cover_bytes("400x400")
+        cover = to_jpeg(cover)
         png = cover.startswith(b"\x89PNG")
         mime = "image/png" if png else "image/jpeg"
         buf = io.BytesIO(data)
