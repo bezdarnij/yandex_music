@@ -5,6 +5,7 @@ import asyncio
 import json
 import logging
 import mimetypes
+import faulthandler
 import os
 import re
 import threading
@@ -614,7 +615,7 @@ def wait_for_track(client: Client, playlist, track_id: str, stop, before: set, r
     return playlist, "stopped"
 
 def set_meta(token: str, track_id: str, title: str, artist: str) -> bool:
-    """Ставит название и артиста уже обработанному файлу. 3 попытки."""
+    """Ставит название и артиста уже обработанному файлу. 5 попыток."""
     for attempt in range(5):
         try:
             r = requests.post(
@@ -728,10 +729,10 @@ def flip_private_bit(out: bytearray, pos: int):
     crc = mp3_crc16(body())
     out[pos + 4], out[pos + 5] = crc >> 8, crc & 255
 
-def make_unique(data: bytes, ext: str, mode: str = "flag") -> bytes:  # noqa
+def make_unique(data: bytes, ext: str) -> bytes:
     """Яндекс узнаёт уже загружавшийся звук и подставляет старую запись с прежней обложкой.
-    mode="flag": меняем служебный бит заголовка первого кадра, звук остаётся тем же.
-    mode="trim": убираем первый звуковой кадр (~26 мс). При любой неуверенности возвращаем файл как был."""
+    Меняем служебные биты в заголовках первых кадров, звук остаётся тем же.
+    При любой неуверенности возвращаем файл как был."""
     if ext != ".mp3":
         return data
     try:
@@ -739,8 +740,6 @@ def make_unique(data: bytes, ext: str, mode: str = "flag") -> bytes:  # noqa
         if not frames or frames[-1][2]:
             return data
         pos, n, _ = frames[-1]
-        if mode == "trim":
-            return data[:pos] + data[pos + n:]  # служебный кадр Xing/Info остаётся
         out = bytearray(data)
         # каждый раз меняем случайный набор кадров: файл не совпадёт ни с одной прошлой загрузкой
         mask = int.from_bytes(os.urandom(8), "big") | 1  # первый звуковой кадр меняется всегда
@@ -825,8 +824,7 @@ def add_cover(data: bytes, ext: str, track, title: str, artist: str) -> bytes:
         logging.warning(f"Обложку для «{title}» добавить не удалось: {e}")
         return data
 
-GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN")
-GITHUB_REPO = os.environ.get("GITHUB_REPO", "bezdarnij/yandex_music")
+# обложка лежит в корне репозитория треков (GITHUB_REPO)
 TEMPLATE_NAME = "cover_template.jpg"  # должен лежать в корне репозитория
 
 def github_template(method: str, **kwargs):
@@ -834,6 +832,8 @@ def github_template(method: str, **kwargs):
     headers = {"Accept": kwargs.pop("accept", "application/vnd.github+json")}
     if GITHUB_TOKEN:
         headers["Authorization"] = f"Bearer {GITHUB_TOKEN}"
+    if method == "GET":
+        kwargs["params"] = {"ref": GITHUB_BRANCH}
     url = f"https://api.github.com/repos/{GITHUB_REPO}/contents/{TEMPLATE_NAME}"
     return requests.request(method, url, headers=headers, timeout=30, **kwargs)
 
@@ -853,7 +853,7 @@ def save_template(image: bytes):
     old = github_template("GET")
     if old.status_code != 404:
         old.raise_for_status()
-    body = {"message": "Новая обложка плейлистов [skip render]",  # без передеплоя бота
+    body = {"message": "Новая обложка плейлистов [skip render]", "branch": GITHUB_BRANCH,
             "content": base64.b64encode(image).decode()}
     if old.status_code == 200:
         body["sha"] = old.json()["sha"]
@@ -865,8 +865,8 @@ async def set_template(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id not in OWNER_IDS:
         await msg.reply_text("Эту обложку может менять только админ.")
         return
-    if not GITHUB_TOKEN:
-        await msg.reply_text("Не задан GITHUB_TOKEN в окружении Render.")
+    if not OWN_REPO_ON:
+        await msg.reply_text("Не заданы GITHUB_TOKEN и GITHUB_REPO в окружении Render.")
         return
     try:
         import io
@@ -948,7 +948,11 @@ def uncensor_job(token: str, src_kind, state: dict, stop, progress=None) -> str:
     for short in dst.fetch_tracks() or []:
         have_ids.add(str(short.id))
         if not str(short.id).isdigit():
-            t = short.track or short.fetch_track()
+            try:
+                t = short.track or short.fetch_track()
+            except Exception as e:
+                logging.warning(f"Трек {short.id} в копии не прочитан: {type(e).__name__}")
+                t = None
             if t:
                 artist = getattr(t, "ugc_artist_name", None) or names(t.artists)
                 have_uploads.add(((t.title or "").lower(), artist.lower()))
@@ -1001,6 +1005,13 @@ def uncensor_job(token: str, src_kind, state: dict, stop, progress=None) -> str:
             break
         track_id, album_id, available = short_info(short)
         track_id = str(track_id)
+        # если один трек занял больше 10 минут, в лог попадёт место зависания
+        if "watchdog" in state:
+            state["watchdog"].cancel()
+        state["watchdog"] = threading.Timer(600, faulthandler.dump_traceback)
+        state["watchdog"].daemon = True
+        state["watchdog"].start()
+        logging.info(f"Позиция {i}/{len(shorts)}: {track_id}")
         if progress and (i % 3 == 1 or track_id in CENSOR_MAP):
             progress(f"Обрабатываю трек {i}/{len(shorts)}")
 
@@ -1095,6 +1106,7 @@ def uncensor_job(token: str, src_kind, state: dict, stop, progress=None) -> str:
             flush()
 
     flush()
+    logging.info("Проход по трекам закончен, проверяю итог")
     pool.shutdown(wait=False, cancel_futures=True)
 
     # опоздавшие замены убираем, чтобы не было дублей с оригиналом
@@ -1290,7 +1302,7 @@ async def ensure_webhook(app: Application):
         try:
             info = await app.bot.get_webhook_info(**slow)
             if info.url != expected or (info.allowed_updates and "callback_query" not in info.allowed_updates):
-                logging.warning(f"Вебхук был «{info.url}», ставлю заново")
+                logging.warning("Вебхук пропал или настроен не так, ставлю заново")
                 await app.bot.set_webhook(url=expected, secret_token=WEBHOOK_SECRET, allowed_updates=Update.ALL_TYPES, **slow)
                 logging.info("Вебхук восстановлен")
             return
@@ -1498,6 +1510,8 @@ async def run_uncensor(update: Update, msg, job: dict):
         result, retry = f"Ошибка: {e}", True
     finally:
         pinger.cancel()
+        if "watchdog" in job["state"]:  # и после ошибки тоже
+            job["state"].pop("watchdog").cancel()
         job["running"] = False
     await edit(result, retry_keyboard(job["state"]) if retry else None)
     if not retry:
@@ -2213,6 +2227,8 @@ async def bulk_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text("Список устарел. Пришли файлы заново.", reply_markup=BACK_KEYBOARD)
         return ADD_ID
     idx = int(parts[2]) if len(parts) > 2 else None
+    if idx is not None and idx >= len(items):
+        return ADD_BATCH  # кнопка от прошлой пачки
     msg = query.message
     if action == "open":
         await msg.edit_text(bulk_detail_text(idx + 1, items[idx]), reply_markup=bulk_detail_keyboard(idx, items[idx]))
