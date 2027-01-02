@@ -574,6 +574,56 @@ def move_to(client: Client, playlist, track_id: str, pos: int):
     playlist = change_playlist(client, playlist, {"op": "insert", "at": pos, "tracks": [entry]})
     return change_playlist(client, playlist, {"op": "delete", "from": end + 1, "to": end + 2})
 
+def copy_order(shorts, copy_tracks, uploaded: dict) -> list:
+    """ID треков копии в порядке исходного плейлиста. Замены ищутся по названию и артисту."""
+    ids = [str(t.id) for t in copy_tracks]
+    own = {}  # (название, артист) -> ID загруженных файлов в копии
+    for sh in copy_tracks:
+        if str(sh.id).isdigit():
+            continue
+        try:
+            t = sh.track or sh.fetch_track()
+            artist = getattr(t, "ugc_artist_name", None) or names(t.artists)
+            own.setdefault(((t.title or "").lower(), artist.lower()), []).append(str(sh.id))
+        except Exception as e:
+            logging.warning(f"Порядок: трек {sh.id} не прочитан: {type(e).__name__}")
+    want, used = [], set()
+    for sh in shorts:
+        sid = str(sh.id)
+        options = [uploaded.get(sid)]
+        if sid in CENSOR_MAP:
+            try:
+                t = sh.track or sh.fetch_track()
+                options += own.get(((t.title or "").lower(), names(t.artists).lower()), [])
+            except Exception as e:
+                logging.warning(f"Порядок: оригинал {sid} не прочитан: {type(e).__name__}")
+        options.append(sid)
+        for tid in options:
+            if tid in ids and tid not in used:
+                want.append(tid)
+                used.add(tid)
+                break
+    return want
+
+def reorder(client: Client, playlist, want: list, stop):
+    """Переставляет треки в порядке want. Ничего не теряет: сначала вставка копии, потом удаление старой записи.
+    Треки, которых нет в исходном плейлисте, оказываются в конце."""
+    playlist = refresh(client, playlist)
+    items = [(str(t.id), getattr(t, "album_id", None)) for t in (playlist.fetch_tracks() or [])]
+    for pos, tid in enumerate(want):
+        if stop.is_set():
+            break
+        if items[pos][0] == tid:
+            continue
+        j = next(k for k in range(pos + 1, len(items)) if items[k][0] == tid)
+        entry = {"id": tid}
+        if items[j][1]:
+            entry["albumId"] = str(items[j][1])
+        playlist = change_playlist(client, playlist, {"op": "insert", "at": pos, "tracks": [entry]})
+        playlist = change_playlist(client, playlist, {"op": "delete", "from": j + 1, "to": j + 2})
+        items.insert(pos, items.pop(j))
+    return playlist
+
 def wait_for_track(client: Client, playlist, track_id: str, stop, before: set, report=None):
     """Ждёт, пока трек появится в плейлисте и станет доступен.
 
@@ -1131,6 +1181,16 @@ def uncensor_job(token: str, src_kind, state: dict, stop, progress=None) -> str:
         except Exception as e:
             logging.error(f"Итоговая проверка не удалась: {e}")
             problems.append("Не удалось проверить итог, открой плейлист и посмотри")
+
+    if not stop.is_set():
+        try:
+            if progress:
+                progress("Расставляю треки по порядку...")
+            dst = refresh(client, dst)
+            dst = reorder(client, dst, copy_order(shorts, dst.fetch_tracks() or [], uploaded), stop)
+        except Exception as e:
+            logging.error(f"Порядок не восстановлен: {type(e).__name__}: {e}")
+            problems.append("Не удалось восстановить порядок треков, запусти сборку ещё раз")
 
     state["incomplete"] = bool(stop.is_set() or problems or skipped)
     text = "⏹ Остановлено.\n" if stop.is_set() else ""
